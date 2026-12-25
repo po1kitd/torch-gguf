@@ -18,9 +18,12 @@ GGML_F16 = 1
 GGML_Q4_0 = 2
 GGML_Q8_0 = 8
 GGML_BF16 = 30
+GGML_Q4_K = 12
+GGML_Q6_K = 14
 
 TYPE_NAMES = {GGML_F32: "F32", GGML_F16: "F16", GGML_Q4_0: "Q4_0",
-              GGML_Q8_0: "Q8_0", GGML_BF16: "BF16"}
+              GGML_Q8_0: "Q8_0", GGML_BF16: "BF16",
+              GGML_Q4_K: "Q4_K", GGML_Q6_K: "Q6_K"}
 NAME_TYPES = {v: k for k, v in TYPE_NAMES.items()}
 
 # metadata value types
@@ -160,6 +163,10 @@ def tensor_to_bytes(t, ggml_type):
         return quantize_q8_0(t)
     if ggml_type == GGML_Q4_0:
         return quantize_q4_0(t)
+    if ggml_type == GGML_Q4_K:
+        return quantize_q4_k(t)
+    if ggml_type == GGML_Q6_K:
+        return quantize_q6_k(t)
     raise ValueError(f"unsupported ggml type {ggml_type}")
 
 
@@ -181,6 +188,10 @@ def bytes_to_tensor(data, ggml_type, shape):
         t = dequantize_q8_0(data, numel)
     elif ggml_type == GGML_Q4_0:
         t = dequantize_q4_0(data, numel)
+    elif ggml_type == GGML_Q4_K:
+        t = dequantize_q4_k(data, numel)
+    elif ggml_type == GGML_Q6_K:
+        t = dequantize_q6_k(data, numel)
     else:
         raise ValueError(f"unsupported ggml type {ggml_type}")
     return t.reshape(shape)
@@ -199,7 +210,7 @@ def save_gguf(path, tensors, metadata=None, quantize=None):
     metadata.setdefault("general.architecture", "torch")
     metadata.setdefault("general.alignment", DEFAULT_ALIGNMENT)
     alignment = metadata["general.alignment"]
-    if any(v in ("Q8_0", "Q4_0") for v in quantize.values()):
+    if any(v in ("Q8_0", "Q4_0", "Q4_K", "Q6_K") for v in quantize.values()):
         metadata.setdefault("general.quantization_version", 2)
 
     items = []
@@ -275,3 +286,143 @@ def load_gguf(path):
         tensors[name] = bytes_to_tensor(
             data[data_start + offset:], ggml_type, shape)
     return tensors, metadata
+
+
+# --- k-quants: 256-value super-blocks ---
+
+def _pack_scale_min_k4(sc, m):
+    """8 scales + 8 mins, 6 bits each -> 12 bytes (ggml layout)."""
+    q = bytearray(12)
+    for j in range(4):
+        q[j] = sc[j] & 63
+        q[j + 4] = m[j] & 63
+    for j in range(4, 8):
+        q[j + 4] = (sc[j] & 0xF) | ((m[j] & 0xF) << 4)
+        q[j - 4] |= (sc[j] >> 4) << 6
+        q[j] |= (m[j] >> 4) << 6
+    return bytes(q)
+
+
+def _unpack_scale_min_k4(q, j):
+    if j < 4:
+        return q[j] & 63, q[j + 4] & 63
+    return ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+
+
+def quantize_q4_k(t):
+    """Super-blocks of 256: f16 d, f16 dmin, 12B packed 6-bit
+    scales/mins (8 sub-blocks of 32), 128B nibbles. 144 bytes."""
+    flat = t.detach().to(torch.float32).reshape(-1)
+    if flat.numel() % 256:
+        raise ValueError("Q4_K needs element count multiple of 256")
+    out = bytearray()
+    for block in flat.reshape(-1, 256):
+        subs = block.reshape(8, 32)
+        lo = subs.amin(dim=1).clamp(max=0)
+        hi = subs.amax(dim=1)
+        step = ((hi - lo) / 15.0).clamp(min=1e-8)
+        d = float(step.max() / 63.0) or 1e-8
+        dmin = float((-lo).max() / 63.0) or 1e-8
+        sc = torch.round(step / d).clamp(0, 63).to(torch.int64).tolist()
+        m = torch.round(-lo / dmin).clamp(0, 63).to(torch.int64).tolist()
+        out += struct.pack("<ee", d, dmin)
+        out += _pack_scale_min_k4(sc, m)
+        qs = bytearray(128)
+        for j in range(8):
+            eff_step = d * sc[j] or 1e-8
+            eff_min = dmin * m[j]
+            codes = torch.round((subs[j] + eff_min) / eff_step)
+            codes = codes.clamp(0, 15).to(torch.uint8).tolist()
+            chunk = (j // 2) * 32
+            for l, c in enumerate(codes):
+                if j % 2 == 0:
+                    qs[chunk + l] |= c
+                else:
+                    qs[chunk + l] |= c << 4
+        out += qs
+    return bytes(out)
+
+
+def dequantize_q4_k(data, numel):
+    out = torch.empty(numel, dtype=torch.float32)
+    for i in range(numel // 256):
+        block = data[i * 144:(i + 1) * 144]
+        d, dmin = struct.unpack_from("<ee", block, 0)
+        scales = block[4:16]
+        qs = block[16:144]
+        for j in range(8):
+            sc, m = _unpack_scale_min_k4(scales, j)
+            chunk = qs[(j // 2) * 32:(j // 2 + 1) * 32]
+            if j % 2 == 0:
+                codes = torch.tensor([b & 0xF for b in chunk],
+                                     dtype=torch.float32)
+            else:
+                codes = torch.tensor([b >> 4 for b in chunk],
+                                     dtype=torch.float32)
+            out[i * 256 + j * 32:i * 256 + (j + 1) * 32] = \
+                d * sc * codes - dmin * m
+    return out
+
+
+def quantize_q6_k(t):
+    """Super-blocks of 256: ql[128] low 4 bits, qh[64] high 2 bits,
+    scales[16] int8 (sub-blocks of 16), f16 d. 210 bytes.
+    value = d * scale[j] * (q - 32)."""
+    flat = t.detach().to(torch.float32).reshape(-1)
+    if flat.numel() % 256:
+        raise ValueError("Q6_K needs element count multiple of 256")
+    out = bytearray()
+    for block in flat.reshape(-1, 256):
+        subs = block.reshape(16, 16)
+        amax = subs.abs().amax(dim=1).clamp(min=1e-8)
+        step = amax / 31.0
+        d = float(step.max() / 127.0) or 1e-8
+        sc = torch.round(step / d).clamp(1, 127).to(torch.int64).tolist()
+        codes = [0] * 256
+        for j in range(16):
+            eff = d * sc[j]
+            c = torch.round(subs[j] / eff + 32).clamp(0, 63)
+            for l, v in enumerate(c.to(torch.int64).tolist()):
+                codes[j * 16 + l] = v
+        ql = bytearray(128)
+        qh = bytearray(64)
+        for half in range(2):
+            base = half * 128
+            for l in range(32):
+                c = [codes[base + l], codes[base + 32 + l],
+                     codes[base + 64 + l], codes[base + 96 + l]]
+                ql[half * 64 + l] = (c[0] & 0xF) | ((c[2] & 0xF) << 4)
+                ql[half * 64 + 32 + l] = (c[1] & 0xF) | ((c[3] & 0xF) << 4)
+                qh[half * 32 + l] = ((c[0] >> 4) | ((c[1] >> 4) << 2)
+                                     | ((c[2] >> 4) << 4)
+                                     | ((c[3] >> 4) << 6))
+        out += ql + qh
+        out += struct.pack("<16b", *sc)
+        out += struct.pack("<e", d)
+    return bytes(out)
+
+
+def dequantize_q6_k(data, numel):
+    out = torch.empty(numel, dtype=torch.float32)
+    for i in range(numel // 256):
+        block = data[i * 210:(i + 1) * 210]
+        ql, qh = block[:128], block[128:192]
+        sc = struct.unpack_from("<16b", block, 192)
+        d = struct.unpack_from("<e", block, 208)[0]
+        for half in range(2):
+            for l in range(32):
+                is_ = l // 16
+                c = [(ql[half * 64 + l] & 0xF)
+                     | ((qh[half * 32 + l] & 3) << 4),
+                     (ql[half * 64 + 32 + l] & 0xF)
+                     | (((qh[half * 32 + l] >> 2) & 3) << 4),
+                     (ql[half * 64 + l] >> 4)
+                     | (((qh[half * 32 + l] >> 4) & 3) << 4),
+                     (ql[half * 64 + 32 + l] >> 4)
+                     | (((qh[half * 32 + l] >> 6) & 3) << 4)]
+                for k in range(4):
+                    j = half * 8 + is_ + 2 * k
+                    out[i * 256 + half * 128 + k * 32 + l] = \
+                        d * sc[j] * (c[k] - 32)
+    return out

@@ -67,10 +67,25 @@ def test_bitlinear_trains():
     assert set(q.unique().tolist()) <= {-1.0, 0.0, 1.0}
 
 
+
+
+def test_kquants():
+    w = torch.randn(512, 256)
+    with tempfile.TemporaryDirectory() as d:
+        for qtype, tol in [("Q4_K", 0.3), ("Q6_K", 0.1)]:
+            path = os.path.join(d, "m.gguf")
+            save_gguf(path, {"w": w}, quantize={"w": qtype})
+            loaded, _ = load_gguf(path)
+            err = (loaded["w"] - w).abs().max().item()
+            print(qtype, "max err", err)
+            assert err < tol, (qtype, err)
+
+
 if __name__ == "__main__":
     test_gguf_roundtrip_f32()
     test_gguf_quantized()
     test_ternarize()
     test_pack_unpack()
     test_bitlinear_trains()
+    test_kquants()
     print("all tests passed")

@@ -21,7 +21,8 @@ loaded, metadata = load_gguf("model.gguf")
 ```
 
 Supported tensor types: F32, F16, BF16, Q8_0, Q4_0
-(32 values per block, one F16 scale per block).
+(32 values per block), and the k-quants Q4_K and Q6_K
+(256-value super-blocks, ggml layout).
 
 ## BitNet
 
