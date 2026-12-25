@@ -1,0 +1,49 @@
+# torch-gguf
+
+GGUF container I/O and BitNet ternary layers for PyTorch.
+
+## GGUF
+
+Read and write GGUF v3 files (the ggml/llama.cpp single-file model
+format) directly from PyTorch tensors, with typed metadata and
+block quantization.
+
+```python
+import torch
+from torch_gguf import save_gguf, load_gguf
+
+tensors = {"blk.0.attn_q.weight": torch.randn(64, 32)}
+save_gguf("model.gguf", tensors,
+          metadata={"general.name": "demo", "llama.block_count": 1},
+          quantize={"blk.0.attn_q.weight": "Q8_0"})
+
+loaded, metadata = load_gguf("model.gguf")
+```
+
+Supported tensor types: F32, F16, BF16, Q8_0, Q4_0
+(32 values per block, one F16 scale per block).
+
+## BitNet
+
+Ternary {-1, 0, +1} weights (BitNet b1.58 style): absmean
+ternarization, straight-through estimator for training, optional
+per-token int8 activation quantization, and packed storage
+(5 ternary values per byte, 1.6 bits/weight).
+
+```python
+from torch_gguf import BitLinear
+
+layer = BitLinear(512, 512)   # nn.Linear drop-in
+y = layer(x)                  # effective weights are ternary
+packed, scale, shape = layer.ternary_state()
+```
+
+## Tests
+
+```
+python tests/test_torch_gguf.py
+```
+
+## License
+
+MIT
