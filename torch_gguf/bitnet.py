@@ -153,6 +153,162 @@ class BitLinearInt8(nn.Module):
             return y.reshape(*shape[:-1], self.out_features)
 
 
+def pack_ternary_2bit(w):
+    """{-1,0,1} tensor -> uint8, 2 bits/element, 4 per byte.
+
+    Code = value + 1 in {0,1,2}; element j of each group of 4
+    along the last dim goes into bits 2j..2j+1 (little-endian),
+    the I2_S / TQ2_0 layout. Last dim must be divisible by 4.
+    """
+    if w.shape[-1] % 4:
+        raise ValueError("last dim must be divisible by 4")
+    codes = (w.detach().to(torch.int64) + 1).reshape(
+        *w.shape[:-1], -1, 4)
+    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int64,
+                          device=w.device)
+    return (codes << shifts).sum(dim=-1).to(torch.uint8)
+
+
+def unpack_ternary_2bit(packed):
+    """uint8 packed by pack_ternary_2bit -> int8 {-1,0,1},
+    last dim expanded 4x."""
+    vals = packed.to(torch.int64).unsqueeze(-1)
+    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int64,
+                          device=packed.device)
+    codes = (vals >> shifts) & 3
+    return (codes.reshape(*packed.shape[:-1], -1) - 1).to(torch.int8)
+
+
+class BitLinearLUT(nn.Module):
+    """Inference-only BitLinear with a lookup-table matmul.
+
+    T-MAC / bitnet.cpp TL-kernel style: the ternary weight is
+    packed 2 bits/element (4 per byte, 0.25 byte/weight). Input
+    activations are grouped by 4 along K; for each token and
+    group a table of all 3**4 = 81 partial sums
+    sum_j w_j * x_j (w_j in {-1,0,1}) is precomputed, and each
+    output is a gather of one table entry per group (indexed by
+    the base-3 number of the group's 4 codes) summed over
+    groups. No multiplication by weights at all -- the table
+    build is the only place activation values meet coefficients,
+    and in a native kernel even that is adds/subs only.
+
+    This pure-torch version keeps activations float (optionally
+    per-token int8-quantized first, like BitLinearInt8);
+    production LUT kernels use int8 activations and SIMD table
+    lookups, which is where the speed comes from. Expect this
+    reference implementation to lose to BLAS/int8 matmul -- it
+    exists to pin down the method and the storage size.
+
+    in_features must be divisible by 4. No gradients: convert a
+    trained BitLinear with from_bitlinear() for deployment.
+    """
+
+    def __init__(self, in_features, out_features, bias=False,
+                 quantize_activations=False):
+        super().__init__()
+        if in_features % 4:
+            raise ValueError("in_features must be divisible by 4")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.quantize_activations = quantize_activations
+        groups = in_features // 4
+        self.register_buffer(
+            "weight_packed",
+            torch.zeros(out_features, groups, dtype=torch.uint8))
+        # Base-3 index (0..80) of each group's 4 codes, derived
+        # from weight_packed; int8 so it costs no more than the
+        # packed weight itself (0.25 byte/weight).
+        self.register_buffer(
+            "idx", torch.zeros(out_features, groups, dtype=torch.int8))
+        self.register_buffer("weight_scale", torch.tensor(1.0))
+        self.register_buffer(
+            "bias", torch.zeros(out_features) if bias else None)
+        # combos[c, j] = coefficient of x_j for table entry c,
+        # where c = sum_j code_j * 3**j and code_j = w_j + 1.
+        c = torch.arange(81)
+        powers = torch.tensor([1, 3, 9, 27])
+        combos = ((c.unsqueeze(1) // powers) % 3 - 1).float()
+        self.register_buffer("combos", combos, persistent=False)
+
+    @classmethod
+    def from_ternary(cls, q, scale, bias=None,
+                    quantize_activations=False):
+        """q: {-1,0,1} tensor (out, in); scale: float."""
+        out_features, in_features = q.shape
+        layer = cls(in_features, out_features, bias=bias is not None,
+                    quantize_activations=quantize_activations)
+        with torch.no_grad():
+            packed = pack_ternary_2bit(q)
+            layer.weight_packed.copy_(packed)
+            codes = (unpack_ternary_2bit(packed).to(torch.int64) + 1)
+            codes = codes.reshape(out_features, -1, 4)
+            powers = torch.tensor([1, 3, 9, 27], dtype=torch.int64)
+            layer.idx.copy_((codes * powers).sum(dim=-1)
+                            .to(torch.int8))
+            layer.weight_scale.fill_(float(scale))
+            if bias is not None:
+                layer.bias.copy_(bias.detach().float())
+        return layer
+
+    @classmethod
+    def from_float(cls, weight, bias=None, quantize_activations=False):
+        """Ternarize a float weight (absmean) into a LUT layer."""
+        q, scale = ternarize(weight.detach())
+        return cls.from_ternary(
+            q, scale, bias=bias,
+            quantize_activations=quantize_activations)
+
+    @classmethod
+    def from_bitlinear(cls, layer, quantize_activations=False):
+        """Convert a trained BitLinear, dropping the latent weights."""
+        q, scale = ternarize(layer.weight.detach())
+        return cls.from_ternary(
+            q, scale, bias=layer.bias,
+            quantize_activations=quantize_activations)
+
+    def storage_bytes(self):
+        """Weight storage: LUT packed+idx vs int8 vs fp16 vs
+        5-values-per-byte packed ternary."""
+        n = self.in_features * self.out_features
+        return {"lut_packed": self.weight_packed.numel(),
+                "lut_idx": self.idx.numel(),
+                "lut_total": self.weight_packed.numel()
+                + self.idx.numel(),
+                "int8": n, "fp16": 2 * n, "packed": (n + 4) // 5}
+
+    def extra_repr(self):
+        return (f"in_features={self.in_features}, "
+                f"out_features={self.out_features}, "
+                f"bias={self.bias is not None}")
+
+    def forward(self, x):
+        with torch.no_grad():
+            shape = x.shape
+            x2 = x.reshape(-1, self.in_features).float()
+            if self.quantize_activations:
+                x2 = quantize_activation_int8(x2)
+            m = x2.shape[0]
+            groups = self.in_features // 4
+            idx = self.idx.long()  # (N, G)
+            # Bound the (chunk, N, G) gather intermediate.
+            chunk = max(1, (1 << 24) // (self.out_features * groups))
+            outs = []
+            for s in range(0, m, chunk):
+                xc = x2[s:s + chunk].reshape(-1, groups, 4)
+                # table[m, g, c] = sum_j combos[c, j] * x[m, g, j]
+                table = torch.einsum("mgj,cj->mgc", xc, self.combos)
+                gathered = table.unsqueeze(1).expand(
+                    -1, self.out_features, groups, 81).gather(
+                    3, idx.view(1, self.out_features, groups, 1)
+                    .expand(xc.shape[0], -1, -1, -1))
+                outs.append(gathered.squeeze(3).sum(dim=2))
+            y = torch.cat(outs, dim=0) * self.weight_scale
+            if self.bias is not None:
+                y = y + self.bias
+            return y.reshape(*shape[:-1], self.out_features)
+
+
 def pack_ternary(q):
     """{-1,0,1} tensor -> uint8 tensor, 5 values per byte.
     Encoding: digit = value + 1 in {0,1,2}, base-3 little-endian."""

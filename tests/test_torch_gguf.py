@@ -6,9 +6,10 @@ import time
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from torch_gguf import (BitLinear, BitLinearInt8, load_gguf,
-                        pack_ternary, save_gguf, ternarize,
-                        unpack_ternary)
+from torch_gguf import (BitLinear, BitLinearInt8, BitLinearLUT,
+                        load_gguf, pack_ternary, pack_ternary_2bit,
+                        save_gguf, ternarize, unpack_ternary,
+                        unpack_ternary_2bit)
 
 torch.manual_seed(0)
 
@@ -104,6 +105,62 @@ def test_bitlinear_int8():
     assert sizes == {"int8": n, "fp16": 2 * n, "packed": (n + 4) // 5}
 
 
+def test_bitlinear_lut():
+    rng_state = torch.get_rng_state()
+    torch.manual_seed(2)
+    # 2-bit pack/unpack roundtrip, 4 values per byte.
+    q = torch.randint(-1, 2, (48, 64)).to(torch.int8)
+    packed = pack_ternary_2bit(q)
+    assert packed.shape == (48, 16) and packed.dtype == torch.uint8
+    assert torch.equal(unpack_ternary_2bit(packed), q)
+    # Exact vs the float path with float activations.
+    for in_f, out_f in [(64, 48), (512, 256)]:
+        layer = BitLinear(in_f, out_f, bias=True,
+                          quantize_activations=False)
+        lut = BitLinearLUT.from_bitlinear(layer)
+        assert lut.weight_packed.shape == (out_f, in_f // 4)
+        assert lut.idx.min() >= 0 and lut.idx.max() <= 80
+        for batch in (1, 7, 32):
+            x = torch.randn(batch, in_f)
+            with torch.no_grad():
+                ref = layer(x)
+            got = lut(x)
+            rel = ((got - ref).norm() / ref.norm()).item()
+            print(f"lut vs float {in_f}x{out_f} batch={batch} "
+                  f"rel err {rel:.2e}")
+            assert rel < 1e-5, rel
+    # from_float agrees with from_bitlinear on the same weight.
+    layer = BitLinear(64, 48, bias=True, quantize_activations=False)
+    other = BitLinearLUT.from_float(layer.weight.detach(),
+                                    bias=layer.bias.detach())
+    lut = BitLinearLUT.from_bitlinear(layer)
+    assert torch.equal(other.weight_packed, lut.weight_packed)
+    assert torch.equal(other.idx, lut.idx)
+    # int8-activation path is comparable to BitLinearInt8.
+    lut_q = BitLinearLUT.from_bitlinear(layer,
+                                        quantize_activations=True)
+    int8_layer = BitLinearInt8.from_bitlinear(layer)
+    x = torch.randn(16, 64)
+    rel = ((lut_q(x) - int8_layer(x)).norm()
+           / int8_layer(x).norm()).item()
+    print(f"lut(int8 act) vs int8 rel err {rel:.2e}")
+    assert rel < 0.02, rel
+    # in_features not divisible by 4 is rejected.
+    try:
+        BitLinearLUT(50, 30)
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    # Storage: packed 0.25 B/weight, idx another 0.25 B/weight.
+    sizes = lut.storage_bytes()
+    n = 64 * 48
+    assert sizes["lut_packed"] == n // 4
+    assert sizes["lut_idx"] == n // 4
+    assert sizes["lut_total"] == n // 2
+    assert sizes["int8"] == n and sizes["fp16"] == 2 * n
+    torch.set_rng_state(rng_state)
+
+
 def test_kquants():
     w = torch.randn(512, 256)
     with tempfile.TemporaryDirectory() as d:
@@ -151,6 +208,7 @@ if __name__ == "__main__":
     test_pack_unpack()
     test_bitlinear_trains()
     test_bitlinear_int8()
+    test_bitlinear_lut()
     test_kquants()
     test_all_qtypes()
     test_q4k_dequant_timing()

@@ -54,10 +54,25 @@ Weight storage per weight:
 |---|---|
 | fp16-expanded | 2 |
 | int8 (`BitLinearInt8`) | 1 |
+| LUT packed 2-bit (`BitLinearLUT`) | 0.25 (+0.25 index) |
 | packed ternary (5/byte) | ~0.2 |
 
+`BitLinearLUT.from_bitlinear(layer)` is a lookup-table matmul
+in the style of T-MAC and bitnet.cpp's TL kernels: the weight
+is packed 2 bits/element (4 per byte, the I2_S/TQ2_0 layout),
+activations are grouped by 4 along K, and for each token and
+group a table of all 3^4 = 81 partial sums is precomputed;
+each output gathers one entry per group (indexed by the
+base-3 number of the group's codes) and sums over groups, so
+weights never multiply anything. This is a pure-torch
+reference: production LUT kernels use int8 activations and
+SIMD table lookups, and torch gather does not reproduce that
+speed -- expect it to lose to the int8 matmul here. Its value
+is the method and the 0.25 byte/weight packed storage.
+
 `benchmarks/bench_bitnet_int8.py` compares the fp16-expanded
-and int8 forwards at 4096x4096.
+and int8 forwards at 4096x4096;
+`benchmarks/bench_bitnet_lut.py` adds the LUT forward.
 
 ## Tests
 
