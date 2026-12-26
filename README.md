@@ -20,9 +20,11 @@ save_gguf("model.gguf", tensors,
 loaded, metadata = load_gguf("model.gguf")
 ```
 
-Supported tensor types: F32, F16, BF16, Q8_0, Q4_0
-(32 values per block), and the k-quants Q4_K and Q6_K
-(256-value super-blocks, ggml layout).
+Supported tensor types: F32, F16, BF16, the legacy block quants
+Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1 (32 values per block), and the
+k-quants Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K (256-value
+super-blocks, ggml layout). Quantization and dequantization are
+fully vectorized with torch tensor ops.
 
 ## BitNet
 

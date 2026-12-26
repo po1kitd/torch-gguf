@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 
 import torch
 
@@ -81,6 +82,34 @@ def test_kquants():
             assert err < tol, (qtype, err)
 
 
+def test_all_qtypes():
+    w = torch.randn(512, 256)
+    tols = [("Q4_1", 0.25), ("Q5_0", 0.17), ("Q5_1", 0.15),
+            ("Q8_1", 0.02), ("Q2_K", 1.2), ("Q3_K", 0.85),  # Q2_K: 4 levels, range ~6
+            ("Q5_K", 0.15), ("Q8_K", 0.02)]
+    with tempfile.TemporaryDirectory() as d:
+        for qtype, tol in tols:
+            path = os.path.join(d, "m.gguf")
+            save_gguf(path, {"w": w}, quantize={"w": qtype})
+            loaded, _ = load_gguf(path)
+            err = (loaded["w"] - w).abs().max().item()
+            print(qtype, "max err", err)
+            assert err < tol, (qtype, err)
+
+
+def test_q4k_dequant_timing():
+    w = torch.randn(4096, 4096)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "m.gguf")
+        save_gguf(path, {"w": w}, quantize={"w": "Q4_K"})
+        t0 = time.perf_counter()
+        loaded, _ = load_gguf(path)
+        dt = time.perf_counter() - t0
+    err = (loaded["w"] - w).abs().max().item()
+    print(f"Q4_K dequant 4096x4096: {dt:.3f}s, max err {err:.4f}")
+    assert err < 0.3
+
+
 if __name__ == "__main__":
     test_gguf_roundtrip_f32()
     test_gguf_quantized()
@@ -88,4 +117,6 @@ if __name__ == "__main__":
     test_pack_unpack()
     test_bitlinear_trains()
     test_kquants()
+    test_all_qtypes()
+    test_q4k_dequant_timing()
     print("all tests passed")
