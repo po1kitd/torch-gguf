@@ -41,6 +41,24 @@ y = layer(x)                  # effective weights are ternary
 packed, scale, shape = layer.ternary_state()
 ```
 
+For inference, `BitLinearInt8.from_bitlinear(layer)` keeps the
+ternary weight as an int8 buffer instead of expanding it to
+float on every forward: activations are quantized per token to
+int8, the matmul accumulates in int32 (`torch._int_mm` when the
+shape allows, int32 fallback otherwise), and the result is
+rescaled by act_scale * weight_scale.
+
+Weight storage per weight:
+
+| format | bytes/weight |
+|---|---|
+| fp16-expanded | 2 |
+| int8 (`BitLinearInt8`) | 1 |
+| packed ternary (5/byte) | ~0.2 |
+
+`benchmarks/bench_bitnet_int8.py` compares the fp16-expanded
+and int8 forwards at 4096x4096.
+
 ## Tests
 
 ```

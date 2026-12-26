@@ -6,8 +6,9 @@ import time
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from torch_gguf import (BitLinear, load_gguf, pack_ternary, save_gguf,
-                        ternarize, unpack_ternary)
+from torch_gguf import (BitLinear, BitLinearInt8, load_gguf,
+                        pack_ternary, save_gguf, ternarize,
+                        unpack_ternary)
 
 torch.manual_seed(0)
 
@@ -70,6 +71,39 @@ def test_bitlinear_trains():
 
 
 
+def test_bitlinear_int8():
+    torch.manual_seed(1)
+    layer = BitLinear(256, 128, bias=True, quantize_activations=True)
+    int8_layer = BitLinearInt8.from_bitlinear(layer)
+    assert int8_layer.weight_int8.dtype == torch.int8
+    assert set(int8_layer.weight_int8.unique().tolist()) <= {-1, 0, 1}
+    # Same ternary weight + same per-token int8 activations, so the
+    # int8 path must match the float path closely (only rounding of
+    # the activation codes differs in order of operations).
+    for batch in (1, 32):
+        x = torch.randn(batch, 256)
+        with torch.no_grad():
+            ref = layer(x)
+        got = int8_layer(x)
+        rel = ((got - ref).norm() / ref.norm()).item()
+        print(f"int8 vs float batch={batch} rel err {rel:.2e}")
+        assert rel < 0.02, rel
+    # from_float agrees with from_bitlinear on the same weight.
+    other = BitLinearInt8.from_float(layer.weight.detach(),
+                                     bias=layer.bias.detach())
+    assert torch.equal(other.weight_int8, int8_layer.weight_int8)
+    assert abs(other.weight_scale.item()
+               - int8_layer.weight_scale.item()) < 1e-6
+    # Odd shapes take the int32 fallback and stay correct.
+    odd = BitLinearInt8.from_float(torch.randn(30, 50))
+    y = odd(torch.randn(3, 50))
+    assert y.shape == (3, 30)
+    # Storage: int8 1 B/weight, fp16 2 B, packed 5 values/byte.
+    sizes = int8_layer.storage_bytes()
+    n = 256 * 128
+    assert sizes == {"int8": n, "fp16": 2 * n, "packed": (n + 4) // 5}
+
+
 def test_kquants():
     w = torch.randn(512, 256)
     with tempfile.TemporaryDirectory() as d:
@@ -116,6 +150,7 @@ if __name__ == "__main__":
     test_ternarize()
     test_pack_unpack()
     test_bitlinear_trains()
+    test_bitlinear_int8()
     test_kquants()
     test_all_qtypes()
     test_q4k_dequant_timing()
