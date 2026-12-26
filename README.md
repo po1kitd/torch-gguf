@@ -78,9 +78,8 @@ and int8 forwards at 4096x4096;
 
 `native/lut_bitnet.c` is the same LUT method fused in C: table
 lookup and int32 accumulation in one loop, accumulators in
-registers (named `__m512i` variables -- an accumulator array
-makes GCC spill them to the stack every iteration, measured
-40% slower), tokens blocked by 4 so each streamed index byte
+registers (named `__m512i` variables; see "What we learned"
+below), tokens blocked by 4 so each streamed index byte
 feeds 4 lookups, columns blocked by 32.  With AVX-512F the
 inner loop is `vpgatherdd` into the 81-entry table; otherwise
 a scalar fused loop.  OpenMP parallelizes over token blocks
@@ -114,12 +113,62 @@ oversubscribe), 4096x4096, median ms
 
 Fusion buys ~5-9x over the torch LUT single-threaded (more
 with OpenMP) and wins at batch=1, where streaming the
-0.25 byte/weight index beats streaming int8 weights.  At
-large batch it still loses badly to int8: `vpgatherdd`
-throughput cannot compete with VNNI `vpdpbusd` doing 64 int8
-MACs per instruction.  The LUT kernel's value on this CPU is
-capacity and small-batch latency, not throughput -- the same
-conclusion as the torch reference, just less extreme.
+0.25 byte/weight index beats streaming int8 weights.
+
+## What we learned (CPU dry run)
+
+Three ways to execute the same ternary layer were compared at
+4096x4096 on an AMD EPYC CPU (AVX-512 + VNNI; medians, shared
+VM, so absolute times vary between runs): FP16-expanded
+(`BitLinear`), int8 (`BitLinearInt8`, `torch._int_mm`), and
+LUT table lookup (`BitLinearLUT`, 81-entry table per 4-group,
+weights packed 2 bits/element), plus the fused native LUT
+kernel above.
+
+Weight storage at 4096x4096:
+
+| path | storage |
+|---|---|
+| FP16-expanded | 33.6 MB (2 B/weight) |
+| int8 | 16.8 MB (1 B/weight) |
+| LUT packed | 4.2 MB (0.25 B/weight; the prepared base-3 index is another 0.25 B/weight) |
+
+Findings:
+
+- **Pure-torch LUT loses on memory traffic, not table cache
+  misses.** It is ~500x slower than int8 at batch 512
+  (8326 ms vs 16 ms in one run). The table itself is
+  332 KB/token, L2-sized; the cost is that `gather`
+  materializes an M*N*(K/4) intermediate tensor -- 537 MB
+  written and re-read at batch 32. Torch ops materialize
+  their output at every op boundary, so lookup results
+  cannot stay in registers and accumulate in place.
+- **Fusing the kernel fixes the intermediate, not the
+  arithmetic gap.** The native kernel is 5-9x faster than
+  torch LUT single-threaded and beats int8 at batch=1
+  (0.66 ms OpenMP vs 2.56 ms), because the streamed weight
+  index is 1/4 the size of int8 weights. At large batch it
+  is still ~50x slower than int8: `vpgatherdd` throughput
+  cannot match VNNI `vpdpbusd` at 64 int8 MACs per
+  instruction (see the table above).
+- **How accumulators are written decides register
+  allocation.** An accumulator array (`acc[4][2]`) made GCC
+  spill to the stack every iteration (~40% slower); named
+  `__m512i` variables stayed in registers. Fusing the loop
+  is necessary but not sufficient.
+- **The int8 path's portable win is memory.** On this CPU
+  it is slower than FP16-expanded at batch=1 (activation
+  quantization is a fixed cost), ~10x faster at batch 32
+  and ~38x at batch 512 -- but CPU FP16 matmul is not
+  native here, so those ratios are inflated. The result
+  that transfers is halving weight storage vs FP16, with
+  exact agreement up to rounding (relative error ~1e-7).
+- **Conclusion:** LUT's value is capacity and small-batch
+  latency, not throughput. Where a tensor/VNNI unit exists,
+  the practical optimum is to store and transfer weights
+  packed (2-bit), expand to int8 on device, and compute
+  with int8 matmul. LUT wins only where no such unit exists
+  (small CPUs, dedicated ternary hardware).
 
 ## Tests
 
