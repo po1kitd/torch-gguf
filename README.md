@@ -74,6 +74,53 @@ is the method and the 0.25 byte/weight packed storage.
 and int8 forwards at 4096x4096;
 `benchmarks/bench_bitnet_lut.py` adds the LUT forward.
 
+### Native LUT kernel
+
+`native/lut_bitnet.c` is the same LUT method fused in C: table
+lookup and int32 accumulation in one loop, accumulators in
+registers (named `__m512i` variables -- an accumulator array
+makes GCC spill them to the stack every iteration, measured
+40% slower), tokens blocked by 4 so each streamed index byte
+feeds 4 lookups, columns blocked by 32.  With AVX-512F the
+inner loop is `vpgatherdd` into the 81-entry table; otherwise
+a scalar fused loop.  OpenMP parallelizes over token blocks
+(over column blocks for batch <= 8, so batch=1 still uses
+every thread).  The packed weight is converted once into a
+transposed base-3 index layout (`prepare_idx`, 0.25
+byte/weight, ~4 ms at 4096x4096), amortized like a model load.
+
+```python
+from torch_gguf import BitLinearLUT, lut_matmul
+
+lut = BitLinearLUT.from_bitlinear(layer, quantize_activations=True)
+y = lut_matmul(x, lut.weight_packed, float(lut.weight_scale))
+```
+
+The ctypes wrapper compiles the kernel on first use
+(`cc -O3 -march=native -fopenmp -shared -fPIC
+-DLUT_BITNET_NO_MAIN`); standalone benchmark:
+`cc -O3 -march=native -fopenmp -o lut_bitnet native/lut_bitnet.c -lm`.
+
+Measured on a shared VM (AMD EPYC 9D25, AVX-512 + VNNI,
+4 vCPU but ~1.5 CPU quota, so OpenMP numbers vary and can
+oversubscribe), 4096x4096, median ms
+(`benchmarks/bench_bitnet_native.py`):
+
+| batch | native 1thr | native OpenMP | torch LUT | int8 |
+|---|---|---|---|---|
+| 1 | 2.09 | 0.66 | 10.35 | 2.56 |
+| 32 | 49.05 | 13.77 | 400.84 | 1.42 |
+| 512 | 832.25 | 635.16 | 7720.26 | 12.50 |
+
+Fusion buys ~5-9x over the torch LUT single-threaded (more
+with OpenMP) and wins at batch=1, where streaming the
+0.25 byte/weight index beats streaming int8 weights.  At
+large batch it still loses badly to int8: `vpgatherdd`
+throughput cannot compete with VNNI `vpdpbusd` doing 64 int8
+MACs per instruction.  The LUT kernel's value on this CPU is
+capacity and small-batch latency, not throughput -- the same
+conclusion as the torch reference, just less extreme.
+
 ## Tests
 
 ```

@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -7,9 +8,9 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from torch_gguf import (BitLinear, BitLinearInt8, BitLinearLUT,
-                        load_gguf, pack_ternary, pack_ternary_2bit,
-                        save_gguf, ternarize, unpack_ternary,
-                        unpack_ternary_2bit)
+                        load_gguf, lut_matmul, pack_ternary,
+                        pack_ternary_2bit, save_gguf, ternarize,
+                        unpack_ternary, unpack_ternary_2bit)
 
 torch.manual_seed(0)
 
@@ -161,6 +162,34 @@ def test_bitlinear_lut():
     torch.set_rng_state(rng_state)
 
 
+def test_bitlinear_lut_native():
+    if shutil.which("cc") is None:
+        print("lut native: skipped (no cc)")
+        return
+    rng_state = torch.get_rng_state()
+    torch.manual_seed(3)
+    # Same int8 activation quantization as BitLinearLUT with
+    # quantize_activations=True, so the fused C kernel must
+    # match it to float rounding.  N=30 exercises the scalar
+    # tail path (not a multiple of the 32-column block).
+    for in_f, out_f in [(64, 48), (512, 256), (64, 30)]:
+        layer = BitLinear(in_f, out_f, quantize_activations=True)
+        lut = BitLinearLUT.from_bitlinear(
+            layer, quantize_activations=True)
+        for batch in (1, 7, 32):
+            x = torch.randn(batch, in_f)
+            ref = lut(x)
+            for nthreads in (1, 0):
+                got = lut_matmul(x, lut.weight_packed,
+                                 float(lut.weight_scale),
+                                 nthreads=nthreads)
+                rel = ((got - ref).norm() / ref.norm()).item()
+                print(f"lut native {in_f}x{out_f} batch={batch} "
+                      f"threads={nthreads} rel err {rel:.2e}")
+                assert rel < 1e-5, rel
+    torch.set_rng_state(rng_state)
+
+
 def test_kquants():
     w = torch.randn(512, 256)
     with tempfile.TemporaryDirectory() as d:
@@ -209,6 +238,7 @@ if __name__ == "__main__":
     test_bitlinear_trains()
     test_bitlinear_int8()
     test_bitlinear_lut()
+    test_bitlinear_lut_native()
     test_kquants()
     test_all_qtypes()
     test_q4k_dequant_timing()

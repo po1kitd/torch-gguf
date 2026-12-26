@@ -4,9 +4,11 @@ from .bitnet import (BitLinear, BitLinearInt8, BitLinearLUT,
                      ternarize, ternarize_ste, pack_ternary,
                      unpack_ternary, pack_ternary_2bit,
                      unpack_ternary_2bit)
+from .lut_native import lut_matmul, lut_matmul_idx, prepare_idx
 
 __all__ = ["load_gguf", "save_gguf", "BitLinear", "BitLinearInt8",
            "BitLinearLUT", "ternarize", "ternarize_ste",
            "pack_ternary", "unpack_ternary", "pack_ternary_2bit",
-           "unpack_ternary_2bit"]
+           "unpack_ternary_2bit", "lut_matmul", "lut_matmul_idx",
+           "prepare_idx"]
 __version__ = "0.1.0"
