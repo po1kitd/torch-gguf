@@ -447,6 +447,83 @@ def test_dequant_raw_tensor_path_exact():
             dequantize_raw(entry, dtype=torch.bfloat16)), name
 
 
+def test_dequant_device_preservation_and_size_declaration():
+    # GPU lazy path: dequantize_raw(device=...) must keep the
+    # result on that device and stay bit-exact vs the default
+    # path. No GPU here, so device="cpu" exercises the same code
+    # (constants/grids are built on the input device).
+    from torch_gguf.gguf_io import NAME_TYPES, TYPE_BLOCK, tensor_to_bytes
+    torch.manual_seed(7)
+    for name in ("Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q2_K", "Q3_K",
+                 "IQ4_NL", "IQ4_XS", "TQ1_0", "TQ2_0", "MXFP4"):
+        w = torch.randn(256, 256) * 0.02
+        raw = tensor_to_bytes(w, NAME_TYPES[name])
+        entry = {"data": torch.frombuffer(bytearray(raw),
+                                          dtype=torch.uint8),
+                 "type": NAME_TYPES[name], "shape": [256, 256]}
+        ref = dequantize_raw(entry)
+        on_dev = dequantize_raw(entry, device="cpu")
+        assert on_dev.device.type == "cpu"
+        assert torch.equal(ref, on_dev), name
+    # grid IQ types (dequantize-only): random blocks, d fields
+    # may be NaN -- equality of the two paths is what matters,
+    # compare with equal_nan via isnan mask + values elsewhere.
+    for name in ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+                 "IQ3_XXS", "IQ3_S"):
+        elems, nbytes = TYPE_BLOCK[NAME_TYPES[name]]
+        data = torch.randint(0, 256, (nbytes * 4,), dtype=torch.uint8)
+        entry = {"data": data, "type": NAME_TYPES[name],
+                 "shape": [elems * 4]}
+        ref = dequantize_raw(entry)
+        on_dev = dequantize_raw(entry, device="cpu")
+        assert torch.equal(torch.isnan(ref), torch.isnan(on_dev)), name
+        mask = ~torch.isnan(ref)
+        assert torch.equal(ref[mask], on_dev[mask]), name
+
+    # Node defaults + size declaration via mocked comfy.
+    import importlib.util, os, sys, tempfile, types
+    root = os.path.join(os.path.dirname(__file__), "..")
+    spec = importlib.util.spec_from_file_location(
+        "torch_gguf_nodes_gpu",
+        os.path.join(root, "comfyui", "ComfyUI-torch-gguf", "nodes.py"))
+    nodes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nodes)
+    assert nodes.DequantCache().budget_bytes == 512 * 2**20
+    inputs = nodes.TorchGGUFUNETLoader.INPUT_TYPES()
+    assert inputs["optional"]["lazy_cache_mb"][1]["default"] == 512
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "tiny.gguf")
+        save_gguf(path,
+                  {"double_blocks.0.weight": torch.randn(64, 32),
+                   "norm.weight": torch.randn(32)},
+                  metadata={"general.architecture": "flux"},
+                  quantize={"double_blocks.0.weight": "Q4_K"})
+        fake_model = types.SimpleNamespace(size=0)
+        comfy = types.ModuleType("comfy")
+        comfy.sd = types.SimpleNamespace(
+            load_diffusion_model_state_dict=lambda sd, model_options={}:
+            fake_model)
+        class manual_cast:
+            Linear = torch.nn.Linear
+            Conv2d = torch.nn.Conv2d
+            Embedding = torch.nn.Embedding
+            LayerNorm = torch.nn.LayerNorm
+            GroupNorm = torch.nn.GroupNorm
+        comfy.ops = types.SimpleNamespace(manual_cast=manual_cast)
+        sys.modules["comfy"] = comfy
+        sys.modules["comfy.sd"] = comfy.sd
+        sys.modules["comfy.ops"] = comfy.ops
+        try:
+            model = nodes.load_model(path, "lazy", lazy_cache_mb=1)
+        finally:
+            del sys.modules["comfy"], sys.modules["comfy.sd"]
+            del sys.modules["comfy.ops"]
+        # declared = quantized bytes (64*32/256*144=1152)
+        # + plain bf16 norm (64) + cache budget (1 MiB)
+        assert model.size == 1152 + 64 + 2**20, model.size
+
+
 if __name__ == "__main__":
     test_gguf_roundtrip_f32()
     test_gguf_quantized()
@@ -466,4 +543,5 @@ if __name__ == "__main__":
     test_lazy_linear_matches_dequantized()
     test_dequant_cache_budget_and_admission()
     test_dequant_raw_tensor_path_exact()
+    test_dequant_device_preservation_and_size_declaration()
     print("all tests passed")

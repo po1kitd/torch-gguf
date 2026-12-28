@@ -75,23 +75,44 @@ quantized) fits system RAM and streams through 12GB VRAM layer by
 layer, like ComfyUI-GGUF.
 
 Speed trade-off: dequantization runs every forward/step unless the
-cache hits (same dtype/device and no weight-function change), and
-dequantization itself is torch tensor ops on CPU then a copy to the
-compute device — expect it to be slower per step than both full
-bf16 (no dequantization, if it fits) and city96's tuned kernels.
-What you get is the memory profile of lazy loading with a simple,
-auditable implementation; measure it against ComfyUI-GGUF on the
-same file/seed to see the gap.
+cache hits (same dtype/device and no weight-function change).
+The quantized bytes are sent to the compute device first and
+dequantized there (GPU dequantization, 2026-12-28): ~0.56 B/param
+over PCIe for Q4_K_M instead of bf16's 2 B/param, and the
+dequantization itself runs as torch tensor ops on the GPU.
+Expect it to still be slower per step than both full bf16 (no
+dequantization, if it fits) and city96's tuned kernels; measure
+it against ComfyUI-GGUF on the same file/seed to see the gap.
 
-Options (lazy only): `lazy_cache_mb` (default 2048, 0 disables) is
+First real-hardware comparison (2026-12-28, RTX 3060 12GB,
+z-image-turbo Q4_K_M, seed 20268500, 832x1216, 8 steps): city96
+35.5/33.0 s; torch-gguf lazy VBAR OOM twice; bf16 full expansion
+322/395 s (does not fit 12GB, offloads every step -- compare
+against fp8 full expansion instead). Causes found: lazy
+dequantization was forced to CPU (`dequantize_raw` did `.cpu()`),
+so every layer/step paid CPU dequantization plus a bf16 PCIe
+transfer; and lazy weights are plain attributes, not Parameters,
+so ComfyUI's parameter-based size accounting could not see them
+(memory manager treats the model as tiny, may not offload the
+text encoder/VAE, and dynamic-VRAM VBAR sizing uses
+`model_size()`). Fixes: GPU dequantization as above, an explicit
+size declaration (`model.size` = quantized bytes + plain tensors
++ cache budget), and the cache default lowered to 512 MiB.
+Re-measurement protocol: same file/prompt/seed/size/steps, four
+conditions -- city96, lazy with `lazy_cache_mb` 512, lazy with
+2048, fp8 full expansion; if OOM recurs, record the allocation
+request size from the log.
+
+Options (lazy only): `lazy_cache_mb` (default 512, 0 disables) is
 the byte budget of a shared LRU dequantization cache with
 frequency-based admission — a plain LRU smaller than the model
 scores 0 hits on the cyclic per-step layer scan, so admission
 only evicts when the newcomer is hotter than the victim, pinning
 a budget-sized subset that hits every step. `lazy_prefetch`
 (default off) dequantizes the next two registered layers on a
-background thread while the current layer computes; it helps
-when compute is on GPU and CPU is idle, and can hurt CPU-only.
+background thread while the current layer computes; with GPU
+dequantization it now also issues GPU work from that thread, so
+leave it off until measured.
 
 Measured 2026-12-28 (shared VM, ~1.5 CPU quota, numbers noisy;
 `benchmarks/bench_lazy_dequant.py --layers 8 --size 1024`):

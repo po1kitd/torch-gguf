@@ -197,7 +197,7 @@ def _qh_pack(q):
     """Codes (n, 32) in 0..31 -> qh bytes (n, 4): uint32 LE,
     bit j is the 5th bit of value j."""
     bits = ((q >> 4) & 1).to(torch.int64)
-    weights = (1 << torch.arange(32, dtype=torch.int64))
+    weights = (1 << torch.arange(32, dtype=torch.int64, device=q.device))
     word = (bits * weights).sum(dim=1).to(torch.int32)
     return word.contiguous().view(torch.uint8).reshape(-1, 4)
 
@@ -205,7 +205,7 @@ def _qh_pack(q):
 def _qh_unpack(qh):
     """qh bytes (n, 4) -> 5th bits (n, 32) in {0, 1}."""
     word = qh.contiguous().view(torch.int32).reshape(-1, 1).to(torch.int64)
-    shifts = torch.arange(32, dtype=torch.int64)
+    shifts = torch.arange(32, dtype=torch.int64, device=qh.device)
     return ((word >> shifts) & 1).to(torch.int32)
 
 
@@ -386,7 +386,8 @@ def _k4_qs_pack(codes):
 def _k4_qs_unpack(qs):
     """qs (n, 128) -> nibble codes (n, 8, 32)."""
     c = qs.to(torch.int32).reshape(-1, 4, 32)
-    codes = torch.empty(qs.shape[0], 8, 32, dtype=torch.int32)
+    codes = torch.empty(qs.shape[0], 8, 32, dtype=torch.int32,
+                        device=qs.device)
     codes[:, 0::2] = c & 0xF
     codes[:, 1::2] = c >> 4
     return codes
@@ -438,7 +439,7 @@ def dequantize_q5_k(data, numel):
     sc, m = _unpack_scale_min_k4(blocks[:, 4:16])
     codes = _k4_qs_unpack(blocks[:, 48:])
     qh = blocks[:, 16:48].to(torch.int32)          # (n, 32) [l]
-    shifts = torch.arange(8, dtype=torch.int32)
+    shifts = torch.arange(8, dtype=torch.int32, device=blocks.device)
     high = (qh[:, None, :] >> shifts[None, :, None]) & 1   # (n, 8, 32)
     codes = (codes + (high << 4)).to(torch.float32)
     a = (d[:, None] * sc.float())[:, :, None]
@@ -477,7 +478,8 @@ def dequantize_q6_k(data, numel):
     sc = blocks[:, 192:208].contiguous().view(torch.int8)
     d = _f16(blocks, 208)
     low = torch.cat([ql & 0xF, ql >> 4], dim=2)        # (n, 2, 4, 32) k
-    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32,
+                          device=blocks.device)
     high = (qh[:, :, None, :] >> shifts[None, None, :, None]) & 3
     codes = (low | (high << 4)).reshape(-1, 16, 16).to(torch.float32)
     a = (d[:, None] * sc.float())[:, :, None]
@@ -538,7 +540,8 @@ def dequantize_q2_k(data, numel):
     scales = blocks[:, 0:16].to(torch.int32).reshape(-1, 2, 4, 2)
     qs = blocks[:, 16:80].to(torch.int32).reshape(-1, 2, 2, 16)
     d, dmin = _f16(blocks, 80), _f16(blocks, 82)
-    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32,
+                          device=blocks.device)
     codes = (qs[:, :, None] >> shifts[None, None, :, None, None]) & 3
     # codes (n, half, pass, group, l); scales (n, half, pass, group)
     sc = (scales & 0xF).float()
@@ -608,11 +611,13 @@ def dequantize_q3_k(data, numel):
     qs = blocks[:, 32:96].to(torch.int32).reshape(-1, 2, 2, 16)
     scale = _q3_scales_unpack(blocks[:, 96:108]).reshape(-1, 2, 4, 2)
     d = _f16(blocks, 108)
-    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32,
+                          device=blocks.device)
     low = (qs[:, :, None] >> shifts[None, None, :, None, None]) & 3
     # low (n, half, pass, group, l); hmask bit half*4+pass of byte
     # [group, l] -- the mask does not advance between halves.
-    bit_shifts = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    bit_shifts = torch.arange(8, dtype=torch.int32,
+                              device=blocks.device).reshape(2, 4)
     hbit = (hmask[:, None, None]
             >> bit_shifts[None, :, :, None, None]) & 1
     codes = low - torch.where(hbit == 1, 0, 4)
@@ -632,9 +637,11 @@ from . import iq_grids as _grids
 _GRID_CACHE = {}
 
 
-def _grid(name):
-    """Decoded codebook float32 tensor (entries, width), cached."""
-    if name not in _GRID_CACHE:
+def _grid(name, device=None):
+    """Decoded codebook float32 tensor (entries, width), cached
+    per device (GPU dequant indexes it with on-device codes)."""
+    key = (name, str(device))
+    if key not in _GRID_CACHE:
         shape = getattr(_grids, name + "_SHAPE")
         vmap = getattr(_grids, name + "_MAP")
         raw = bytes.fromhex(getattr(_grids, name + "_HEX").decode())
@@ -645,24 +652,26 @@ def _grid(name):
         codes = (packed.to(torch.int32)[:, None] >> shifts[None, :])
         codes = (codes & ((1 << bits) - 1)).reshape(-1)
         table = torch.tensor(vmap, dtype=torch.float32)
-        _GRID_CACHE[name] = table[codes.long()].reshape(shape)
-    return _GRID_CACHE[name]
+        _GRID_CACHE[key] = table[codes.long()].reshape(shape).to(device)
+    return _GRID_CACHE[key]
 
 
-_KSIGNS = None
+_KSIGNS = {}
 
 
-def _ksigns():
-    global _KSIGNS
-    if _KSIGNS is None:
-        _KSIGNS = torch.frombuffer(bytearray(_grids.KSIGNS_IQ2XS),
-                                   dtype=torch.uint8)
-    return _KSIGNS
+def _ksigns(device=None):
+    key = str(device)
+    if key not in _KSIGNS:
+        _KSIGNS[key] = torch.frombuffer(
+            bytearray(_grids.KSIGNS_IQ2XS),
+            dtype=torch.uint8).clone().to(device)
+    return _KSIGNS[key]
 
 
 def _sign_bits(sign_bytes):
     """Sign bytes (...,) int32 -> +/-1 float (..., 8), bit set = -1."""
-    shifts = torch.arange(8, dtype=torch.int32)
+    shifts = torch.arange(8, dtype=torch.int32,
+                          device=sign_bytes.device)
     bits = (sign_bytes[..., None] >> shifts) & 1
     return torch.where(bits == 0, 1.0, -1.0)
 
@@ -692,11 +701,14 @@ def dequantize_iq2_xxs(data, numel):
     d = _f16(blocks, 0)
     qs = _u32(blocks, 2, 16).reshape(-1, 8, 2)      # [ib32, aux]
     db = d[:, None] * (0.5 + (qs[:, :, 1] >> 28).float()) * 0.25
-    sign_idx = (qs[:, :, 1, None] >> torch.tensor([0, 7, 14, 21])) & 0x7F
-    signs = _sign_bits(_ksigns()[sign_idx.long()].to(torch.int32))
+    sign_idx = (qs[:, :, 1, None]
+                >> torch.tensor([0, 7, 14, 21],
+                                device=blocks.device)) & 0x7F
+    signs = _sign_bits(_ksigns(blocks.device)[sign_idx.long()].to(torch.int32))
     grid_idx = (qs[:, :, 0, None]
-                >> torch.tensor([0, 8, 16, 24])) & 0xFF
-    grid = _grid("IQ2XXS_GRID")[grid_idx.long()]    # (n,8,4,8)
+                >> torch.tensor([0, 8, 16, 24],
+                                device=blocks.device)) & 0xFF
+    grid = _grid("IQ2XXS_GRID", blocks.device)[grid_idx.long()]    # (n,8,4,8)
     return (db[:, :, None, None] * grid * signs).reshape(-1)
 
 
@@ -708,8 +720,8 @@ def dequantize_iq2_xs(data, numel):
     qs = _u16(blocks, 2, 32).reshape(-1, 16, 2)
     scales = _nibble_scales(blocks[:, 66:74])       # (n, 16)
     db = d[:, None] * (0.5 + scales.float()) * 0.25
-    signs = _sign_bits(_ksigns()[(qs >> 9).long()].to(torch.int32))
-    grid = _grid("IQ2XS_GRID")[(qs & 511).long()]   # (n,16,2,8)
+    signs = _sign_bits(_ksigns(blocks.device)[(qs >> 9).long()].to(torch.int32))
+    grid = _grid("IQ2XS_GRID", blocks.device)[(qs & 511).long()]   # (n,16,2,8)
     return (db[:, :, None, None] * grid * signs).reshape(-1)
 
 
@@ -721,12 +733,13 @@ def dequantize_iq2_s(data, numel):
     qs = blocks[:, 2:34].to(torch.int32).reshape(-1, 16, 2)
     signs_b = blocks[:, 34:66].to(torch.int32).reshape(-1, 16, 2)
     qh = blocks[:, 66:74].to(torch.int32).reshape(-1, 8, 1)
-    qh = (qh >> torch.tensor([0, 2, 4, 6])) & 3    # (n,8,4)
+    qh = (qh >> torch.tensor([0, 2, 4, 6],
+                             device=blocks.device)) & 3  # (n,8,4)
     scales = _nibble_scales(blocks[:, 74:82])
     db = d[:, None] * (0.5 + scales.float()) * 0.25
     idx = qs | (qh.reshape(-1, 16, 2) << 8)
     signs = _sign_bits(signs_b)
-    grid = _grid("IQ2S_GRID")[idx.long()]
+    grid = _grid("IQ2S_GRID", blocks.device)[idx.long()]
     return (db[:, :, None, None] * grid * signs).reshape(-1)
 
 
@@ -739,10 +752,11 @@ def dequantize_iq3_xxs(data, numel):
     scales = _u32(blocks, 66, 8)                    # (n, 8)
     db = d[:, None] * (0.5 + (scales >> 28).float()) * 0.5
     sign_idx = (scales[:, :, None]
-                >> torch.tensor([0, 7, 14, 21])) & 0x7F
-    signs = _sign_bits(_ksigns()[sign_idx.long()].to(torch.int32))
+                >> torch.tensor([0, 7, 14, 21],
+                                device=blocks.device)) & 0x7F
+    signs = _sign_bits(_ksigns(blocks.device)[sign_idx.long()].to(torch.int32))
     # grid rows are 4 wide; qs holds two indices per 8 outputs
-    grid = _grid("IQ3XXS_GRID")[qs.long()]          # (n,8,4,2,4)
+    grid = _grid("IQ3XXS_GRID", blocks.device)[qs.long()]          # (n,8,4,2,4)
     grid = grid.reshape(-1, 8, 4, 8)
     return (db[:, :, None, None] * grid * signs).reshape(-1)
 
@@ -754,13 +768,13 @@ def dequantize_iq3_s(data, numel):
     d = _f16(blocks, 0)
     qs = blocks[:, 2:66].to(torch.int32).reshape(-1, 8, 4, 2)
     qh = blocks[:, 66:74].to(torch.int32).reshape(-1, 8, 1)
-    qh = (qh >> torch.arange(8)) & 1                # (n,8,8)
+    qh = (qh >> torch.arange(8, device=blocks.device)) & 1  # (n,8,8)
     signs_b = blocks[:, 74:106].to(torch.int32).reshape(-1, 8, 4)
     scales = _nibble_scales(blocks[:, 106:110])     # (n, 8)
     db = d[:, None] * (1 + 2 * scales.float())
     idx = qs | (qh.reshape(-1, 8, 4, 2) << 8)
     signs = _sign_bits(signs_b)
-    grid = _grid("IQ3S_GRID")[idx.long()].reshape(-1, 8, 4, 8)
+    grid = _grid("IQ3S_GRID", blocks.device)[idx.long()].reshape(-1, 8, 4, 8)
     return (db[:, :, None, None] * grid * signs).reshape(-1)
 
 
@@ -774,9 +788,10 @@ def dequantize_iq1_s(data, numel):
     qh = _u16(blocks, 34, 8)                        # (n, 8)
     dl = d[:, None] * (2 * ((qh >> 12) & 7).float() + 1)
     delta = torch.where((qh & 0x8000) == 0, 0.125, -0.125)
-    highs = (qh[:, :, None] >> torch.tensor([0, 3, 6, 9])) & 7
+    highs = (qh[:, :, None]
+             >> torch.tensor([0, 3, 6, 9], device=blocks.device)) & 7
     idx = qs | (highs << 8)
-    grid = _grid("IQ1S_GRID")[idx.long()]           # (n,8,4,8)
+    grid = _grid("IQ1S_GRID", blocks.device)[idx.long()]           # (n,8,4,8)
     return (dl[:, :, None, None]
             * (grid + delta[:, :, None, None])).reshape(-1)
 
@@ -788,16 +803,19 @@ def dequantize_iq1_m(data, numel):
     blocks = _blocks(data, numel, 256, 56)
     qs = blocks[:, 0:32].to(torch.int32).reshape(-1, 8, 4)
     qh = blocks[:, 32:48].to(torch.int32).reshape(-1, 16, 1)
-    qh = ((qh >> torch.tensor([0, 4])) & 0xF).reshape(-1, 32)
+    qh = ((qh >> torch.tensor([0, 4], device=blocks.device))
+          & 0xF).reshape(-1, 32)
     scales = _u16(blocks, 48, 4)                    # (n, 4)
-    top = (scales & 0xF000) >> torch.tensor([12, 8, 4, 0])
+    top = (scales & 0xF000) >> torch.tensor([12, 8, 4, 0],
+                                            device=blocks.device)
     d_bits = (top[:, 0] | top[:, 1] | top[:, 2] | top[:, 3])
     d = d_bits.to(torch.uint16).view(torch.float16).float()
-    ls = (scales[:, :, None] >> torch.tensor([0, 3, 6, 9])) & 7
+    ls = (scales[:, :, None]
+          >> torch.tensor([0, 3, 6, 9], device=blocks.device)) & 7
     dl = d[:, None, None] * (2 * ls.float() + 1)    # (n,4,4) per 16
     idx = qs.reshape(-1, 32) | ((qh & 7) << 8)
     delta = torch.where((qh & 8) == 0, 0.125, -0.125)
-    grid = _grid("IQ1S_GRID")[idx.long()]           # (n,32,8)
+    grid = _grid("IQ1S_GRID", blocks.device)[idx.long()]           # (n,32,8)
     # dl is per 16 outputs, delta per grid row of 8
     y = (grid + delta[:, :, None]).reshape(-1, 16, 16)
     return (dl.reshape(-1, 16, 1) * y).reshape(-1)
@@ -807,8 +825,9 @@ _KVALUES_IQ4NL = (-127, -104, -83, -65, -49, -35, -22, -10,
                   1, 13, 25, 38, 53, 69, 89, 113)
 
 
-def _iq4_table():
-    return torch.tensor(_KVALUES_IQ4NL, dtype=torch.float32)
+def _iq4_table(device=None):
+    return torch.tensor(_KVALUES_IQ4NL, dtype=torch.float32,
+                        device=device)
 
 
 def dequantize_iq4_nl(data, numel):
@@ -816,7 +835,7 @@ def dequantize_iq4_nl(data, numel):
     blocks = _blocks(data, numel, 32, 18)
     d = _f16(blocks, 0)
     codes = _nibbles_unpack(blocks[:, 2:].to(torch.int32))
-    return (d[:, None] * _iq4_table()[codes.long()]).reshape(-1)
+    return (d[:, None] * _iq4_table(blocks.device)[codes.long()]).reshape(-1)
 
 
 def quantize_iq4_nl(t):
@@ -838,12 +857,13 @@ def dequantize_iq4_xs(data, numel):
     d = _f16(blocks, 0)
     scales_h = _u16(blocks, 2, 1)[:, 0]
     scales_l = _nibble_scales(blocks[:, 4:8])       # (n, 8)
-    high = (scales_h[:, None] >> (2 * torch.arange(8))) & 3
+    high = (scales_h[:, None]
+            >> (2 * torch.arange(8, device=blocks.device))) & 3
     scales = (scales_l | (high << 4)).float() - 32
     dl = d[:, None] * scales                        # (n, 8)
     qs = blocks[:, 8:136].to(torch.int32).reshape(-1, 8, 16)
     codes = torch.cat([qs & 0xF, qs >> 4], dim=2)   # (n,8,32)
-    vals = _iq4_table()[codes.long()]
+    vals = _iq4_table(blocks.device)[codes.long()]
     return (dl[:, :, None] * vals).reshape(-1)
 
 
@@ -926,7 +946,8 @@ def dequantize_tq1_0(data, numel):
     qs = blocks[:, 0:48].to(torch.int32)
     qh = blocks[:, 48:52].to(torch.int32)
     d = _f16(blocks, 52)
-    w = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int32)
+    w = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int32,
+                     device=blocks.device)
     # ggml's trick relies on uint8 wraparound in byte * 3^k
     parts = [((qs[:, :32, None] * w) & 0xFF).permute(0, 2, 1)
              .reshape(-1, 160),
@@ -956,7 +977,8 @@ def dequantize_mxfp4(data, numel):
     blocks = _blocks(data, numel, 32, 17)
     d = _e8m0_half(blocks[:, 0].to(torch.int32))
     codes = _nibbles_unpack(blocks[:, 1:].to(torch.int32))
-    table = torch.tensor(_KVALUES_MXFP4, dtype=torch.float32)
+    table = torch.tensor(_KVALUES_MXFP4, dtype=torch.float32,
+                         device=blocks.device)
     return (d[:, None] * table[codes.long()]).reshape(-1)
 
 
@@ -1195,9 +1217,19 @@ def load_gguf_raw(path):
     return tensors, metadata
 
 
-def dequantize_raw(entry, dtype=None):
-    """Dequantize one load_gguf_raw() entry, optionally converting."""
-    raw = entry["data"].detach().cpu().contiguous()
+def dequantize_raw(entry, dtype=None, device=None):
+    """Dequantize one load_gguf_raw() entry, optionally converting.
+
+    device: move the quantized bytes there first and dequantize
+    on that device (GPU lazy path: ~0.56 B/param over PCIe
+    instead of bf16 2 B/param, and dequantization itself runs
+    on the GPU). Default keeps the entry's current device --
+    previously this forced .cpu(), which made every lazy layer
+    dequantize on CPU and ship bf16 to the GPU each step."""
+    raw = entry["data"].detach()
+    if device is not None:
+        raw = raw.to(device)
+    raw = raw.contiguous()
     # Pass the uint8 tensor straight through: converting to bytes
     # first was the dominant cost of lazy dequantization.
     t = bytes_to_tensor(raw, entry["type"], entry["shape"])

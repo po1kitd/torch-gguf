@@ -114,12 +114,14 @@ class QuantizedTensor(torch.Tensor):
         return len(self._orig_shape)
 
     def dequantize(self, dtype=None, device=None):
+        # Send the quantized bytes (~0.56 B/param for Q4_K_M) to
+        # the target device first and dequantize there. The old
+        # path dequantized on CPU and shipped bf16 (2 B/param)
+        # every layer every step -- the main reason lazy mode
+        # lost ~10x to ComfyUI-GGUF on a 3060 (2026-12-28).
         entry = {"data": torch.Tensor(self), "type": self.ggml_type,
                  "shape": list(self._orig_shape)}
-        t = dequantize_raw(entry, dtype=dtype)
-        if device is not None:
-            t = t.to(device)
-        return t
+        return dequantize_raw(entry, dtype=dtype, device=device)
 
 
 
@@ -132,7 +134,7 @@ class DequantCache:
     and evicts least-recently-used entries over budget_bytes.
     budget_bytes=0 disables caching. Thread-safe (prefetch)."""
 
-    def __init__(self, budget_bytes=2 * 2**30):
+    def __init__(self, budget_bytes=512 * 2**20):
         self.budget_bytes = int(budget_bytes)
         self._entries = OrderedDict()
         self._freq = {}  # access counts for admission control
@@ -432,7 +434,7 @@ def remap_state_dict(sd, metadata):
     return sd
 
 
-def load_model(path, weight_dtype="default", lazy_cache_mb=2048,
+def load_model(path, weight_dtype="default", lazy_cache_mb=512,
                lazy_prefetch=False):
     """Dequantize (or keep quantized for "lazy") + build a MODEL."""
     import comfy.sd  # only available inside ComfyUI
@@ -451,8 +453,11 @@ def load_model(path, weight_dtype="default", lazy_cache_mb=2048,
                 sd[name] = QuantizedTensor(
                     entry["data"], entry["shape"], entry["type"])
         sd = remap_state_dict(sd, metadata)
-        qbytes = sum(v.numel() for v in sd.values()
+        qbytes = sum(torch.Tensor(v).numel() for v in sd.values()
                      if isinstance(v, QuantizedTensor))
+        plain_bytes = sum(v.numel() * v.element_size()
+                          for v in sd.values()
+                          if not isinstance(v, QuantizedTensor))
         log.info("torch-gguf lazy: %s -> %d tensors, %.2f GiB "
                  "quantized", os.path.basename(path), len(sd),
                  qbytes / 2**30)
@@ -469,6 +474,28 @@ def load_model(path, weight_dtype="default", lazy_cache_mb=2048,
                 "ComfyUI could not detect a diffusion model from "
                 f"this GGUF (architecture="
                 f"{metadata.get('general.architecture')!r})")
+        # Size declaration: lazy weights are plain attributes,
+        # not Parameters, so ComfyUI's parameter-based size
+        # accounting cannot see them; the memory manager then
+        # treats the diffusion model as tiny, may not offload
+        # the text encoder/VAE, and (with dynamic VRAM) sizes
+        # the model's VBAR from model_size() -- a likely
+        # contributor to the VBAR OOM seen 2026-12-28.
+        # ModelPatcher caches its size in .size (0 = recalc);
+        # declare quantized bytes + plain tensors + the
+        # dequant cache budget, which is what lazy mode can
+        # actually occupy on the GPU.
+        declared = qbytes + plain_bytes + cache.budget_bytes
+        try:
+            model.size = declared
+            log.info("torch-gguf lazy: declared model size "
+                     "%.2f GiB (quantized %.2f + plain %.2f + "
+                     "cache %.2f)", declared / 2**30,
+                     qbytes / 2**30, plain_bytes / 2**30,
+                     cache.budget_bytes / 2**30)
+        except Exception:
+            log.exception("torch-gguf: could not declare model "
+                          "size; ComfyUI may under-account VRAM")
         return model
 
     dtype, fp8_opt = WEIGHT_DTYPES[weight_dtype]
@@ -516,7 +543,7 @@ class TorchGGUFUNETLoader:
             "unet_name": (_gguf_filenames(),),
             "weight_dtype": (list(WEIGHT_DTYPES), {"default": "default"}),
         }, "optional": {
-            "lazy_cache_mb": ("INT", {"default": 2048, "min": 0,
+            "lazy_cache_mb": ("INT", {"default": 512, "min": 0,
                                       "max": 65536}),
             "lazy_prefetch": ("BOOLEAN", {"default": False}),
         }}
@@ -526,7 +553,7 @@ class TorchGGUFUNETLoader:
     CATEGORY = "loaders"
 
     def load_unet(self, unet_name, weight_dtype="default",
-                  lazy_cache_mb=2048, lazy_prefetch=False):
+                  lazy_cache_mb=512, lazy_prefetch=False):
         return (load_model(_resolve_path(unet_name), weight_dtype,
                            lazy_cache_mb, lazy_prefetch),)
 

@@ -1,5 +1,34 @@
 # Update notes
 
+## 2026-12-28 (night) — GPU dequantization for lazy mode
+
+First comparison against city96 ComfyUI-GGUF on real hardware
+(RTX 3060 12GB, z-image-turbo Q4_K_M, seed 20268500, 832x1216,
+8 steps): city96 35.5/33.0 s, torch-gguf lazy VBAR OOM twice,
+bf16 full expansion 322/395 s (bf16 6B does not fit 12GB and
+offloads every step; fp8 is the fair full-expansion control).
+
+Root causes: (1) `dequantize_raw` forced `.cpu()`, so lazy
+dequantization ran on CPU and shipped bf16 (2 B/param) over
+PCIe every layer every step. (2) Lazy weights are plain
+attributes, not Parameters, so ComfyUI's size accounting
+could not see them -- the memory manager may not offload the
+text encoder/VAE and dynamic-VRAM VBAR sizing derives from
+`model_size()`.
+
+Fixes: all dequantizers are now device-correct (constant
+tensors, IQ grids and sign tables are built on the input
+device); `dequantize_raw(entry, device=...)` moves the
+quantized bytes (~0.56 B/param for Q4_K_M) to the target
+device and dequantizes there; the node declares
+`model.size` = quantized bytes + plain tensors + cache
+budget; `lazy_cache_mb` default lowered 2048 -> 512 MiB.
+CPU-path output is bit-exact vs before (tested, including
+explicit `device="cpu"` for every type, grid IQ included).
+GPU exactness/speed still need the 3060 re-measurement:
+same conditions, city96 / lazy 512 MiB / lazy 2048 MiB /
+fp8 full; record the allocation request size if OOM recurs.
+
 ## 2026-12-28 (later) — lazy dequantization speed-up
 
 Profiling found the lazy path's dominant cost was not
