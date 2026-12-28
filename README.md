@@ -176,6 +176,22 @@ Findings:
   with int8 matmul. LUT wins only where no such unit exists
   (small CPUs, dedicated ternary hardware).
 
+`load_gguf(path, dtype=torch.bfloat16)` converts each tensor right
+after dequantization (peak memory: one float32 tensor plus the
+converted dict); `read_gguf_info(path)` returns metadata and tensor
+names/shapes/types without dequantizing.
+
+## ComfyUI custom node
+
+`comfyui/ComfyUI-torch-gguf/` is a ComfyUI loader node
+(`TorchGGUFUNETLoader`, plus `TorchGGUFInfo`) that dequantizes a
+GGUF diffusion model to bf16/fp16/fp32/fp8 and hands it to
+`comfy.sd.load_diffusion_model_state_dict` — a drop-in replacement
+for city96's `UnetLoaderGGUF`, built to compare full dequantization
+against lazy quantized ops. See `comfyui/README.md` for install,
+usage, and the memory limits (a 32B model at bf16 is ~64 GiB and
+will not fit a 12GB card; that trade-off is the point).
+
 ## Tests
 
 ```

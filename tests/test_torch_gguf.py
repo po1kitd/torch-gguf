@@ -268,6 +268,139 @@ def test_iq_grid_dequantize_only():
             raise AssertionError(f"{qtype} should refuse to quantize")
 
 
+def test_load_gguf_dtype_and_info():
+    import os, tempfile
+    tensors = {"w": torch.randn(64, 32), "b": torch.randn(32)}
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "m.gguf")
+        save_gguf(path, tensors,
+                  metadata={"general.architecture": "flux"},
+                  quantize={"w": "Q4_K"})
+        sd, meta = load_gguf(path)  # default stays float32
+        assert sd["w"].dtype == torch.float32
+        sd, meta = load_gguf(path, dtype=torch.bfloat16)
+        assert sd["w"].dtype == torch.bfloat16
+        assert sd["b"].dtype == torch.bfloat16
+        from torch_gguf import read_gguf_info
+        meta, infos = read_gguf_info(path)
+        assert meta["general.architecture"] == "flux"
+        by_name = {t["name"]: t for t in infos}
+        assert by_name["w"]["type"] == "Q4_K"
+        assert by_name["w"]["shape"] == [64, 32]
+
+
+def test_comfyui_nodes_mocked():
+    # Mock folder_paths + comfy.sd, load a tiny GGUF through the node.
+    import importlib.util, os, sys, tempfile, types
+    root = os.path.join(os.path.dirname(__file__), "..")
+    spec = importlib.util.spec_from_file_location(
+        "torch_gguf_nodes",
+        os.path.join(root, "comfyui", "ComfyUI-torch-gguf", "nodes.py"))
+    nodes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nodes)
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "tiny.gguf")
+        save_gguf(path,
+                  {"model.diffusion_model.double_blocks.0.weight":
+                   torch.randn(64, 32),
+                   "model.diffusion_model.norm.weight": torch.randn(32)},
+                  metadata={"general.architecture": "flux"},
+                  quantize={"model.diffusion_model.double_blocks.0.weight":
+                            "Q4_K"})
+        nodes.folder_paths = types.SimpleNamespace(
+            get_filename_list=lambda key: ["tiny.gguf"]
+            if key == "unet_gguf" else [],
+            get_full_path=lambda key, name: path
+            if key == "unet_gguf" else None)
+        seen = {}
+        comfy = types.ModuleType("comfy")
+        comfy.sd = types.SimpleNamespace(
+            load_diffusion_model_state_dict=lambda sd, model_options={}:
+            seen.update(sd=sd, model_options=model_options) or "MODEL")
+        sys.modules["comfy"] = comfy
+        sys.modules["comfy.sd"] = comfy.sd
+        try:
+            loader = nodes.TorchGGUFUNETLoader()
+            assert loader.INPUT_TYPES()["required"]["unet_name"][0] == \
+                ["tiny.gguf"]
+            (model,) = loader.load_unet("tiny.gguf", "fp8_e4m3fn_fast")
+            assert model == "MODEL"
+            sd = seen["sd"]
+            # prefix stripped, 2D fp8, 1D kept bf16
+            assert set(sd) == {"double_blocks.0.weight", "norm.weight"}
+            assert sd["double_blocks.0.weight"].dtype == \
+                torch.float8_e4m3fn
+            assert sd["norm.weight"].dtype == torch.bfloat16
+            assert seen["model_options"] == {"fp8_optimizations": True}
+            (text,) = nodes.TorchGGUFInfo().info("tiny.gguf")
+            assert "architecture: flux" in text and "Q4_K x1" in text
+        finally:
+            del sys.modules["comfy"], sys.modules["comfy.sd"]
+
+
+def test_lazy_linear_matches_dequantized():
+    import importlib.util, os, sys, tempfile, types
+    root = os.path.join(os.path.dirname(__file__), "..")
+    spec = importlib.util.spec_from_file_location(
+        "torch_gguf_nodes_lazy",
+        os.path.join(root, "comfyui", "ComfyUI-torch-gguf", "nodes.py"))
+    nodes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nodes)
+
+    # Mock comfy.ops.manual_cast with plain torch layers whose
+    # forward goes through cast_bias_weight like ComfyUI's.
+    class CastLinear(torch.nn.Linear):
+        def forward(self, input):
+            weight, bias = self.cast_bias_weight(input)
+            return torch.nn.functional.linear(input, weight, bias)
+
+        def cast_bias_weight(self, input=None, dtype=None,
+                             device=None, bias_dtype=None, **kw):
+            return self.weight, self.bias
+
+    class manual_cast:
+        Linear = CastLinear
+        Conv2d = torch.nn.Conv2d
+        Embedding = torch.nn.Embedding
+        LayerNorm = torch.nn.LayerNorm
+        GroupNorm = torch.nn.GroupNorm
+    LazyOps = nodes.make_lazy_ops(
+        types.SimpleNamespace(manual_cast=manual_cast))
+
+    torch.manual_seed(0)
+    w = torch.randn(64, 32)
+    b = torch.randn(64)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "tiny.gguf")
+        save_gguf(path, {"weight": w, "bias": b},
+                  metadata={"general.architecture": "flux"},
+                  quantize={"weight": "Q4_K"})
+        from torch_gguf import load_gguf_raw, dequantize_raw
+        raw, _ = load_gguf_raw(path)
+        entry = raw["weight"]
+        qt = nodes.QuantizedTensor(entry["data"], entry["shape"],
+                                   entry["type"])
+        assert qt.shape == (64, 32) and qt.dtype == torch.uint8
+
+        layer = LazyOps.Linear(32, 64)
+        layer.load_state_dict({"weight": qt, "bias": b})
+        x = torch.randn(4, 32)
+        y_lazy = layer(x)
+        ref = torch.nn.functional.linear(
+            x, dequantize_raw(entry), b)
+        assert torch.allclose(y_lazy, ref, atol=1e-6), \
+            (y_lazy - ref).abs().max()
+        # cache: second forward reuses, clearing drops it
+        assert layer._dequant_cache is not None
+        assert torch.allclose(layer(x), ref, atol=1e-6)
+        layer.clear_dequant_cache()
+        assert layer._dequant_cache is None
+        # bf16 compute dtype conversion
+        y_bf16 = layer(x.to(torch.bfloat16))
+        assert y_bf16.dtype == torch.bfloat16
+
+
 if __name__ == "__main__":
     test_gguf_roundtrip_f32()
     test_gguf_quantized()
@@ -282,4 +415,7 @@ if __name__ == "__main__":
     test_q4k_dequant_timing()
     test_iq_tq_mxfp4_quantize_roundtrip()
     test_iq_grid_dequantize_only()
+    test_load_gguf_dtype_and_info()
+    test_comfyui_nodes_mocked()
+    test_lazy_linear_matches_dequantized()
     print("all tests passed")

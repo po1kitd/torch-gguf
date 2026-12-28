@@ -1092,10 +1092,9 @@ def save_gguf(path, tensors, metadata=None, quantize=None):
         f.write(out)
 
 
-def load_gguf(path):
-    """Returns (tensors dict of float32, metadata dict)."""
-    with open(path, "rb") as f:
-        data = f.read()
+def _parse_header(data):
+    """Returns (metadata, infos, data_start). infos are
+    (name, shape, ggml_type, offset) in file order."""
     r = _Reader(data)
     if r.bytes(4) != MAGIC:
         raise ValueError("not a GGUF file")
@@ -1119,10 +1118,94 @@ def load_gguf(path):
         ggml_type = r.read("<I")
         offset = r.read("<Q")
         infos.append((name, list(reversed(dims)), ggml_type, offset))
+    return metadata, infos, _align(r.pos, alignment)
 
-    data_start = _align(r.pos, alignment)
+
+def read_gguf_info(path):
+    """Header only, no dequantization: returns (metadata, tensors)
+    where tensors is a list of {"name", "shape", "type"} dicts.
+    Reads the whole file into memory (header is at the front, but
+    GGUF has no header length field); use for inspection, not for
+    streaming huge models."""
+    with open(path, "rb") as f:
+        data = f.read()
+    metadata, infos, _ = _parse_header(data)
+    tensors = [{"name": name, "shape": shape,
+                "type": TYPE_NAMES.get(ggml_type, str(ggml_type))}
+               for name, shape, ggml_type, _ in infos]
+    return metadata, tensors
+
+
+# ggml_type -> (elements per block, bytes per block)
+TYPE_BLOCK = {
+    GGML_F32: (1, 4), GGML_F16: (1, 2), GGML_BF16: (1, 2),
+    GGML_Q4_0: (32, 18), GGML_Q4_1: (32, 20), GGML_Q5_0: (32, 22),
+    GGML_Q5_1: (32, 24), GGML_Q8_0: (32, 34), GGML_Q8_1: (32, 36),
+    GGML_Q2_K: (256, 84), GGML_Q3_K: (256, 110), GGML_Q4_K: (256, 144),
+    GGML_Q5_K: (256, 176), GGML_Q6_K: (256, 210), GGML_Q8_K: (256, 292),
+    GGML_IQ2_XXS: (256, 66), GGML_IQ2_XS: (256, 74),
+    GGML_IQ3_XXS: (256, 98), GGML_IQ1_S: (256, 50),
+    GGML_IQ4_NL: (32, 18), GGML_IQ3_S: (256, 110),
+    GGML_IQ2_S: (256, 82), GGML_IQ4_XS: (256, 136),
+    GGML_IQ1_M: (256, 56), GGML_TQ1_0: (256, 54),
+    GGML_TQ2_0: (256, 66), GGML_MXFP4: (32, 17),
+}
+
+
+def load_gguf_raw(path):
+    """Lazy variant: returns (tensors, metadata) where tensors maps
+    name -> {"data": uint8 tensor of quantized bytes, "type": ggml
+    type id, "type_name": str, "shape": list}. Dequantize later with
+    bytes_to_tensor(data.numpy().tobytes() / bytes(data), type, shape)
+    or dequantize_raw() below. Memory is the quantized file size."""
+    with open(path, "rb") as f:
+        data = f.read()
+    metadata, infos, data_start = _parse_header(data)
     tensors = {}
     for name, shape, ggml_type, offset in infos:
-        tensors[name] = bytes_to_tensor(
-            data[data_start + offset:], ggml_type, shape)
+        if ggml_type not in TYPE_BLOCK:
+            raise ValueError(f"unsupported ggml type {ggml_type}")
+        elems, nbytes = TYPE_BLOCK[ggml_type]
+        numel = 1
+        for d in shape:
+            numel *= d
+        total = numel // elems * nbytes
+        raw = data[data_start + offset:data_start + offset + total]
+        tensors[name] = {
+            "data": torch.frombuffer(bytearray(raw),
+                                     dtype=torch.uint8).clone(),
+            "type": ggml_type,
+            "type_name": TYPE_NAMES.get(ggml_type, str(ggml_type)),
+            "shape": list(shape),
+        }
+    return tensors, metadata
+
+
+def dequantize_raw(entry, dtype=None):
+    """Dequantize one load_gguf_raw() entry, optionally converting."""
+    raw = entry["data"].detach().cpu().contiguous()
+    t = bytes_to_tensor(bytes(raw.untyped_storage()),
+                        entry["type"], entry["shape"])
+    if dtype is not None and t.dtype != dtype:
+        t = t.to(dtype)
+    return t
+
+
+def load_gguf(path, dtype=None):
+    """Returns (tensors dict, metadata dict).
+
+    dtype: optional torch dtype (e.g. torch.bfloat16,
+    torch.float8_e4m3fn). Each tensor is converted right after
+    dequantization, so peak memory is one float32 tensor plus the
+    converted dict, instead of a whole float32 model. Default None
+    keeps the historical float32 result."""
+    with open(path, "rb") as f:
+        data = f.read()
+    metadata, infos, data_start = _parse_header(data)
+    tensors = {}
+    for name, shape, ggml_type, offset in infos:
+        t = bytes_to_tensor(data[data_start + offset:], ggml_type, shape)
+        if dtype is not None and t.dtype != dtype:
+            t = t.to(dtype)
+        tensors[name] = t
     return tensors, metadata
