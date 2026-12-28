@@ -142,6 +142,12 @@ def _blocks(data, numel, block_elems, block_bytes):
         raise ValueError(
             f"element count {numel} not a multiple of {block_elems}")
     n = numel // block_elems * block_bytes
+    if isinstance(data, torch.Tensor):
+        # Tensor-native path (lazy dequant): no bytes round-trip.
+        # bytes(tensor.untyped_storage()) iterates in Python and
+        # measured ~1s for a 576KiB Q4_K tensor -- 500x the actual
+        # dequantization. Slicing a uint8 tensor is free.
+        return data.detach().reshape(-1)[:n].reshape(-1, block_bytes)
     raw = torch.frombuffer(bytearray(data[:n]), dtype=torch.uint8).clone()
     return raw.reshape(-1, block_bytes)
 
@@ -380,8 +386,10 @@ def _k4_qs_pack(codes):
 def _k4_qs_unpack(qs):
     """qs (n, 128) -> nibble codes (n, 8, 32)."""
     c = qs.to(torch.int32).reshape(-1, 4, 32)
-    codes = torch.stack([c & 0xF, c >> 4], dim=2)
-    return codes.reshape(-1, 8, 32)
+    codes = torch.empty(qs.shape[0], 8, 32, dtype=torch.int32)
+    codes[:, 0::2] = c & 0xF
+    codes[:, 1::2] = c >> 4
+    return codes
 
 
 def quantize_q4_k(t):
@@ -402,9 +410,9 @@ def dequantize_q4_k(data, numel):
     d, dmin = _f16(blocks, 0), _f16(blocks, 2)
     sc, m = _unpack_scale_min_k4(blocks[:, 4:16])
     codes = _k4_qs_unpack(blocks[:, 16:]).to(torch.float32)
-    y = (d[:, None, None] * sc[:, :, None].float() * codes
-         - dmin[:, None, None] * m[:, :, None].float())
-    return y.reshape(-1)
+    a = (d[:, None] * sc.float())[:, :, None]
+    b = (-dmin[:, None] * m.float())[:, :, None]
+    return codes.mul_(a).add_(b).reshape(-1)
 
 
 def quantize_q5_k(t):
@@ -433,9 +441,9 @@ def dequantize_q5_k(data, numel):
     shifts = torch.arange(8, dtype=torch.int32)
     high = (qh[:, None, :] >> shifts[None, :, None]) & 1   # (n, 8, 32)
     codes = (codes + (high << 4)).to(torch.float32)
-    y = (d[:, None, None] * sc[:, :, None].float() * codes
-         - dmin[:, None, None] * m[:, :, None].float())
-    return y.reshape(-1)
+    a = (d[:, None] * sc.float())[:, :, None]
+    b = (-dmin[:, None] * m.float())[:, :, None]
+    return codes.mul_(a).add_(b).reshape(-1)
 
 
 def quantize_q6_k(t):
@@ -472,8 +480,8 @@ def dequantize_q6_k(data, numel):
     shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
     high = (qh[:, :, None, :] >> shifts[None, None, :, None]) & 3
     codes = (low | (high << 4)).reshape(-1, 16, 16).to(torch.float32)
-    y = d[:, None, None] * sc.float()[:, :, None] * (codes - 32)
-    return y.reshape(-1)
+    a = (d[:, None] * sc.float())[:, :, None]
+    return codes.add_(-32).mul_(a).reshape(-1)
 
 
 def quantize_q8_k(t):
@@ -1017,7 +1025,13 @@ def bytes_to_tensor(data, ggml_type, shape):
     numel = 1
     for d in shape:
         numel *= d
-    if ggml_type == GGML_F32:
+    if ggml_type in (GGML_F32, GGML_F16, GGML_BF16) \
+            and isinstance(data, torch.Tensor):
+        view = {GGML_F32: torch.float32, GGML_F16: torch.float16,
+                GGML_BF16: torch.bfloat16}[ggml_type]
+        t = data.detach().reshape(-1)[:numel * view.itemsize] \
+            .contiguous().view(view).to(torch.float32)
+    elif ggml_type == GGML_F32:
         t = torch.frombuffer(bytearray(data[:numel * 4]),
                              dtype=torch.float32).clone()
     elif ggml_type == GGML_F16:
@@ -1184,8 +1198,9 @@ def load_gguf_raw(path):
 def dequantize_raw(entry, dtype=None):
     """Dequantize one load_gguf_raw() entry, optionally converting."""
     raw = entry["data"].detach().cpu().contiguous()
-    t = bytes_to_tensor(bytes(raw.untyped_storage()),
-                        entry["type"], entry["shape"])
+    # Pass the uint8 tensor straight through: converting to bytes
+    # first was the dominant cost of lazy dequantization.
+    t = bytes_to_tensor(raw, entry["type"], entry["shape"])
     if dtype is not None and t.dtype != dtype:
         t = t.to(dtype)
     return t

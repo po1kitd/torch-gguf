@@ -1,5 +1,36 @@
 # Update notes
 
+## 2026-12-28 (later) — lazy dequantization speed-up
+
+Profiling found the lazy path's dominant cost was not
+dequantization: `dequantize_raw` converted the quantized uint8
+tensor to `bytes` via `bytes(tensor.untyped_storage())`, which
+iterates in Python — ~1 s for a 576 KiB Q4_K tensor (1024x1024),
+about 500x the ~2 ms actual dequantization. The dequantizers
+now accept uint8 tensors directly (free slicing, no copy), and
+Q4_K/Q5_K/Q6_K scale application is fused in-place. Output is
+bit-exact vs the old bytes path (tested for Q4_K, Q5_K, Q6_K,
+Q8_0, IQ4_XS, float32 and bf16).
+
+The per-layer one-entry cache also retained every layer after
+the first step — the whole model dequantized, defeating lazy
+mode. It is replaced by a shared byte-budgeted LRU cache
+(`lazy_cache_mb`, default 2048 MiB, 0 disables) with
+frequency-based admission: plain LRU under a sub-model budget
+scores 0 hits on the cyclic per-step layer scan, admission
+control pins a budget-sized subset instead. Optional
+`lazy_prefetch` dequantizes the next two layers on a
+background thread.
+
+Benchmark (`benchmarks/bench_lazy_dequant.py`, shared VM,
+noisy): 8 layers 1024x1024 Q4_K, ms/step — lazy no cache
+27.6, half-stack cache 19.8, prefetch + half cache 7.9,
+full-stack cache 2.4, full bf16 1.6. Per-layer dequantize to
+bf16 at 1024x1024: Q4_K ~2-5 ms, Q5_K ~1.2 ms, Q8_0 ~0.5 ms,
+IQ4_XS ~14-20 ms (grid gather). GPU numbers need real
+hardware; dequantization is still CPU torch ops + copy, so
+tuned kernels (city96) should still win per step.
+
 ## 2026-12-28 — IQ/TQ/MXFP4 types and ComfyUI custom node
 
 A large revision in two steps, both verified against the

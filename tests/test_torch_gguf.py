@@ -8,7 +8,7 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from torch_gguf import gguf_io
-from torch_gguf import (BitLinear, BitLinearInt8, BitLinearLUT,
+from torch_gguf import (BitLinear, dequantize_raw, BitLinearInt8, BitLinearLUT,
                         load_gguf, lut_matmul, pack_ternary,
                         pack_ternary_2bit, save_gguf, ternarize,
                         unpack_ternary, unpack_ternary_2bit)
@@ -401,6 +401,52 @@ def test_lazy_linear_matches_dequantized():
         assert y_bf16.dtype == torch.bfloat16
 
 
+def test_dequant_cache_budget_and_admission():
+    import importlib.util, os
+    root = os.path.join(os.path.dirname(__file__), "..")
+    spec = importlib.util.spec_from_file_location(
+        "torch_gguf_nodes_cache",
+        os.path.join(root, "comfyui", "ComfyUI-torch-gguf", "nodes.py"))
+    nodes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nodes)
+    # budget holds 2 of 4 entries; cyclic scan must still hit
+    cache = nodes.DequantCache(2 * 1024)
+    entry = lambda: torch.zeros(512, dtype=torch.bfloat16)
+    for step in range(4):
+        for k in range(4):
+            if cache.get(k) is None:
+                cache.put(k, entry())
+    assert cache.bytes_used <= 2 * 1024
+    assert len(cache) == 2
+    assert cache.hits > 0, "admission control failed: cyclic 0 hits"
+    # oversized entry never cached; budget 0 disables
+    cache.put("big", torch.zeros(4096, dtype=torch.bfloat16))
+    assert cache.get("big") is None
+    off = nodes.DequantCache(0)
+    off.put(1, entry())
+    assert off.get(1) is None and len(off) == 0
+    cache.clear()
+    assert len(cache) == 0 and cache.bytes_used == 0
+
+
+def test_dequant_raw_tensor_path_exact():
+    # tensor-native dequantize_raw must match the bytes path exactly
+    from torch_gguf.gguf_io import bytes_to_tensor, NAME_TYPES, tensor_to_bytes
+    torch.manual_seed(3)
+    for name in ("Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ4_XS"):
+        w = torch.randn(256, 256) * 0.02
+        raw = tensor_to_bytes(w, NAME_TYPES[name])
+        via_bytes = bytes_to_tensor(raw, NAME_TYPES[name], [256, 256])
+        entry = {"data": torch.frombuffer(bytearray(raw),
+                                          dtype=torch.uint8),
+                 "type": NAME_TYPES[name], "shape": [256, 256]}
+        via_tensor = dequantize_raw(entry)
+        assert torch.equal(via_bytes, via_tensor), name
+        assert torch.equal(
+            via_bytes.to(torch.bfloat16),
+            dequantize_raw(entry, dtype=torch.bfloat16)), name
+
+
 if __name__ == "__main__":
     test_gguf_roundtrip_f32()
     test_gguf_quantized()
@@ -418,4 +464,6 @@ if __name__ == "__main__":
     test_load_gguf_dtype_and_info()
     test_comfyui_nodes_mocked()
     test_lazy_linear_matches_dequantized()
+    test_dequant_cache_budget_and_admission()
+    test_dequant_raw_tensor_path_exact()
     print("all tests passed")

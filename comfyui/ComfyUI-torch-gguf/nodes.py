@@ -27,6 +27,9 @@ ComfyUI-GGUF's CLIP loaders for those.
 import logging
 import os
 import sys
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
@@ -119,7 +122,137 @@ class QuantizedTensor(torch.Tensor):
         return t
 
 
-def make_lazy_ops(comfy_ops):
+
+class DequantCache:
+    """Byte-budgeted LRU cache of dequantized weights.
+
+    The old per-layer one-entry cache retained every layer after
+    the first step, i.e. the whole model dequantized -- defeating
+    lazy mode's memory point. This cache is shared across layers
+    and evicts least-recently-used entries over budget_bytes.
+    budget_bytes=0 disables caching. Thread-safe (prefetch)."""
+
+    def __init__(self, budget_bytes=2 * 2**30):
+        self.budget_bytes = int(budget_bytes)
+        self._entries = OrderedDict()
+        self._freq = {}  # access counts for admission control
+        self._bytes = 0
+        self._lock = threading.Lock()
+        self.hits = self.misses = self.evictions = 0
+
+    @staticmethod
+    def _size(t):
+        return t.numel() * t.element_size()
+
+    def get(self, key):
+        with self._lock:
+            self._freq[key] = self._freq.get(key, 0) + 1
+            t = self._entries.get(key)
+            if t is None:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return t
+
+    def put(self, key, t):
+        if self.budget_bytes <= 0:
+            return
+        size = self._size(t)
+        if size > self.budget_bytes:
+            return  # single layer larger than budget: never cache
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._bytes -= self._size(old)
+            # Admission control: a diffusion step scans layers in
+            # the same order every time, so plain LRU with a budget
+            # smaller than the stack scores 0 hits (each admission
+            # evicts the entry needed furthest in the future --
+            # which is the next step's first). Only evict when the
+            # newcomer is accessed more often than the LRU victim;
+            # in steady state this pins a budget-sized subset and
+            # hits on it every step.
+            while self._bytes + size > self.budget_bytes \
+                    and self._entries:
+                victim_key = next(iter(self._entries))
+                if self._freq.get(key, 0) <= \
+                        self._freq.get(victim_key, 0):
+                    return
+                evicted = self._entries.pop(victim_key)
+                self._bytes -= self._size(evicted)
+                self.evictions += 1
+            self._entries[key] = t
+            self._bytes += size
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._freq.clear()
+            self._bytes = 0
+
+    @property
+    def bytes_used(self):
+        with self._lock:
+            return self._bytes
+
+    def __len__(self):
+        with self._lock:
+            return len(self._entries)
+
+
+class _Prefetcher:
+    """Dequantize upcoming layers on one background thread.
+
+    Layers register in load order, which approximates execution
+    order in diffusion models. When a layer runs, the next
+    `lookahead` registered layers are submitted; their _dequant
+    then finds the result in the shared cache (or waits on the
+    future via the cache put). Optional and off by default:
+    on CPU-only runs it competes for cores with compute."""
+
+    def __init__(self, lookahead=2):
+        self.lookahead = lookahead
+        self.layers = []
+        self._executor = None
+        self._submitted = set()
+        self._lock = threading.Lock()
+
+    def register(self, layer):
+        with self._lock:
+            if layer not in self.layers:
+                layer._prefetch_index = len(self.layers)
+                self.layers.append(layer)
+
+    def trigger(self, layer, dtype, device):
+        if self.lookahead <= 0:
+            return
+        idx = getattr(layer, "_prefetch_index", None)
+        if idx is None:
+            return
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="gguf-prefetch")
+            todo = []
+            for nxt in self.layers[idx + 1: idx + 1 + self.lookahead]:
+                key = id(nxt)
+                if key not in self._submitted:
+                    self._submitted.add(key)
+                    todo.append(nxt)
+        for nxt in todo:
+            self._executor.submit(nxt._prefetch_dequant, dtype, device)
+
+    def reset_step(self):
+        with self._lock:
+            self._submitted.clear()
+
+    def shutdown(self):
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
+
+def make_lazy_ops(comfy_ops, cache=None, prefetch_lookahead=0):
     """Build a comfy.ops.manual_cast subclass whose layers
     dequantize QuantizedTensor weights per forward.
 
@@ -128,9 +261,15 @@ def make_lazy_ops(comfy_ops):
     """
     manual_cast = comfy_ops.manual_cast
 
+    shared_cache = cache if cache is not None else DequantCache()
+    prefetcher = _Prefetcher(prefetch_lookahead) \
+        if prefetch_lookahead > 0 else None
+
     class LazyLayer:
         cache_enabled = True
         _dequant_cache = None
+        _shared_cache = shared_cache
+        _prefetcher = prefetcher
 
         def _load_from_state_dict(self, state_dict, prefix, *args,
                                   **kwargs):
@@ -145,6 +284,8 @@ def make_lazy_ops(comfy_ops):
                         # plain tensor for a registered parameter.
                         self._parameters.pop(attr, None)
                         object.__setattr__(self, attr, value)
+                        if self._prefetcher is not None:
+                            self._prefetcher.register(self)
                     elif value is not None:
                         setattr(self, attr, torch.nn.Parameter(
                             value, requires_grad=False))
@@ -163,15 +304,28 @@ def make_lazy_ops(comfy_ops):
                 return out
             wf = getattr(self, "weight_function", None)
             key = (id(t), dtype, str(device), id(wf))
-            if self.cache_enabled and self._dequant_cache is not None \
-                    and self._dequant_cache[0] == key:
-                return self._dequant_cache[1]
+            if self._prefetcher is not None:
+                self._prefetcher.trigger(self, dtype, device)
+            if self.cache_enabled:
+                hit = self._shared_cache.get(key)
+                if hit is not None:
+                    self._dequant_cache = (key, hit)
+                    return hit
             out = t.dequantize(dtype=dtype, device=device)
             if wf is not None:
                 out = wf(out)
             if self.cache_enabled:
+                self._shared_cache.put(key, out)
                 self._dequant_cache = (key, out)
             return out
+
+        def _prefetch_dequant(self, dtype, device):
+            t = getattr(self, "weight", None)
+            if isinstance(t, QuantizedTensor):
+                try:
+                    self._dequant(t, dtype, device)
+                except Exception:
+                    log.exception("torch-gguf prefetch failed")
 
         def cast_bias_weight(self, input=None, dtype=None, device=None,
                              bias_dtype=None, **kwargs):
@@ -192,6 +346,9 @@ def make_lazy_ops(comfy_ops):
 
         def clear_dequant_cache(self):
             self._dequant_cache = None
+            self._shared_cache.clear()
+            if self._prefetcher is not None:
+                self._prefetcher.reset_step()
 
     class LazyOps(manual_cast):
         """manual_cast ops with per-layer lazy dequantization."""
@@ -275,7 +432,8 @@ def remap_state_dict(sd, metadata):
     return sd
 
 
-def load_model(path, weight_dtype="default"):
+def load_model(path, weight_dtype="default", lazy_cache_mb=2048,
+               lazy_prefetch=False):
     """Dequantize (or keep quantized for "lazy") + build a MODEL."""
     import comfy.sd  # only available inside ComfyUI
 
@@ -298,7 +456,12 @@ def load_model(path, weight_dtype="default"):
         log.info("torch-gguf lazy: %s -> %d tensors, %.2f GiB "
                  "quantized", os.path.basename(path), len(sd),
                  qbytes / 2**30)
-        model_options = {"custom_operations": make_lazy_ops(comfy.ops)}
+        cache = DequantCache(int(lazy_cache_mb) * 2**20)
+        model_options = {"custom_operations": make_lazy_ops(
+            comfy.ops, cache=cache,
+            prefetch_lookahead=2 if lazy_prefetch else 0)}
+        log.info("torch-gguf lazy cache budget %d MiB, prefetch %s",
+                 lazy_cache_mb, lazy_prefetch)
         model = comfy.sd.load_diffusion_model_state_dict(
             sd, model_options=model_options)
         if model is None:
@@ -352,14 +515,20 @@ class TorchGGUFUNETLoader:
         return {"required": {
             "unet_name": (_gguf_filenames(),),
             "weight_dtype": (list(WEIGHT_DTYPES), {"default": "default"}),
+        }, "optional": {
+            "lazy_cache_mb": ("INT", {"default": 2048, "min": 0,
+                                      "max": 65536}),
+            "lazy_prefetch": ("BOOLEAN", {"default": False}),
         }}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "load_unet"
     CATEGORY = "loaders"
 
-    def load_unet(self, unet_name, weight_dtype="default"):
-        return (load_model(_resolve_path(unet_name), weight_dtype),)
+    def load_unet(self, unet_name, weight_dtype="default",
+                  lazy_cache_mb=2048, lazy_prefetch=False):
+        return (load_model(_resolve_path(unet_name), weight_dtype,
+                           lazy_cache_mb, lazy_prefetch),)
 
 
 class TorchGGUFInfo:
