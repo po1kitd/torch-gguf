@@ -1,0 +1,113 @@
+# Update notes
+
+## 2026-12-28 — IQ/TQ/MXFP4 types and ComfyUI custom node
+
+A large revision in two steps, both verified against the
+reference implementation before shipping.
+
+### Step 1: remaining GGUF tensor types (commit 7c782f3)
+
+Added the twelve tensor types that were still missing:
+
+- IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
+  IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23),
+  IQ1_M (29), TQ1_0 (34), TQ2_0 (35), MXFP4 (39)
+
+With these, every ggml tensor type in current use
+dequantizes here: F32/F16/BF16, the legacy quants
+Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1, the k-quants
+Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K, all IQ types, both TQ
+(ternary) types, and MXFP4.
+
+- The IQ codebooks live in `torch_gguf/iq_grids.py`,
+  extracted programmatically from ggml's tables (MIT,
+  ggml authors) rather than transcribed by hand. IQ1_S
+  and IQ1_M share one grid.
+- Verification: random blocks for all twelve new types
+  dequantize with max abs diff **0.0** against the
+  reference `gguf` package. Quantized output also
+  round-trips through the reference dequantizer exactly.
+- Quantization is supported for IQ4_NL and IQ4_XS
+  (nearest codebook entry), TQ1_0/TQ2_0 (ternary), and
+  MXFP4 (E8M0 scale + nearest E2M1 value).
+- The grid IQ types (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+  IQ2_S, IQ3_XXS, IQ3_S) are **dequantize-only**: ggml
+  quantizes them with an importance matrix, so
+  `save_gguf` with one of them raises
+  `NotImplementedError` instead of writing a poor
+  approximation silently.
+
+### Step 2: ComfyUI custom node with lazy dequantization (commit 024a439)
+
+`comfyui/ComfyUI-torch-gguf/` is a ComfyUI custom node
+package, a UNETLoader equivalent for GGUF diffusion
+models:
+
+- `TorchGGUFUNETLoader` — lists `.gguf` files from the
+  `unet_gguf` / `diffusion_models` / `unet` folders and
+  returns a MODEL. `weight_dtype` choices mirror core
+  UNETLoader (default/bf16/fp16/fp32/fp8_e4m3fn/
+  fp8_e4m3fn_fast/fp8_e5m2) plus **`lazy`**.
+- `TorchGGUFInfo` — architecture, tensor/parameter
+  counts, per-type breakdown, and bf16/fp8/fp32 size
+  estimates, from the header only.
+
+New library APIs behind it: `load_gguf(path, dtype=...)`
+converts each tensor right after dequantizing instead of
+materializing the whole model in float32;
+`read_gguf_info(path)` reads the header only;
+`load_gguf_raw(path)` + `dequantize_raw(entry, dtype)`
+keep tensors as quantized bytes for lazy use.
+
+**Lazy dequantization** (`weight_dtype=lazy`): weights
+stay as quantized bytes in a `QuantizedTensor`; a
+`comfy.ops.manual_cast` subclass (the same official
+`custom_operations` hook other GGUF loaders use)
+dequantizes each layer only at forward time, converts to
+the compute dtype, and runs the usual linear/conv.
+LoRA weight/bias functions are applied, and a one-entry
+per-layer cache avoids re-dequantizing within a step.
+
+Memory, honestly: full expansion of a ~6B model
+(z-image) is ~12 GiB in bf16 (tight on a 12 GB card),
+~6 GiB in fp8. A ~32B model (FLUX.2 dev) is ~64 GiB
+bf16 / ~32 GiB fp8 and does not fit a 12 GB card at
+all — lazy mode is required there, at quantized size
+plus one layer's dequantized weight. The trade-off is
+speed: lazy dequantizes on every forward (cache hits
+aside) with plain torch ops, so expect it to lose to
+both full bf16 expansion (when that fits) and tuned
+GGUF kernels. Measuring that gap on real hardware is
+the next step.
+
+Diffusion-model GGUF files keep ComfyUI's original
+tensor names, so no architecture-specific key remapping
+is needed for flux / z-image; only the common
+`model.diffusion_model.` prefix strip and
+`comfy.gguf.orig_shape.*` reshapes are applied.
+Text-encoder GGUF files (llama.cpp naming) are out of
+scope for this node.
+
+## 2026-12-26 — all Q types, vectorization, BitNet inference paths
+
+- Added Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q5_K, Q8_K;
+  all quantize/dequantize paths rewritten as vectorized
+  torch tensor ops (commit 0e405f6). Verified exact
+  against the reference on real z-image Q5_K / Q4_K
+  files, ~450x faster than the previous loop version.
+- `BitLinearInt8`: ternary weights as an int8 buffer,
+  per-token int8 activations, int32 accumulation.
+- `BitLinearLUT`: 2-bit packed weights, 81-entry
+  partial-sum lookup tables (T-MAC style), plus a fused
+  native C kernel (`native/lut_bitnet.c`).
+- README "What we learned (CPU dry run)": measured
+  comparison of the fp16 / int8 / LUT paths and why
+  packed storage + on-device int8 expansion is the
+  practical optimum where tensor/VNNI units exist.
+
+## 2026-12-25 — first release
+
+GGUF v3 reader/writer with typed metadata, F32/F16/BF16,
+Q8_0/Q4_0, then Q4_K/Q6_K k-quants; BitNet ternary
+`BitLinear` with absmean ternarization, STE training,
+int8 activations, and 5-values-per-byte packing.
