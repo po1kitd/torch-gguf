@@ -7,6 +7,7 @@ import time
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from torch_gguf import gguf_io
 from torch_gguf import (BitLinear, BitLinearInt8, BitLinearLUT,
                         load_gguf, lut_matmul, pack_ternary,
                         pack_ternary_2bit, save_gguf, ternarize,
@@ -230,6 +231,43 @@ def test_q4k_dequant_timing():
     assert err < 0.3
 
 
+def test_iq_tq_mxfp4_quantize_roundtrip():
+    # quantizable types: nearest-table / ternary / E2M1 fits
+    for qtype, tol in [("IQ4_NL", 0.6), ("IQ4_XS", 0.6),
+                       ("TQ1_0", 2.5), ("TQ2_0", 2.5),
+                       ("MXFP4", 1.0)]:
+        w = torch.randn(64, 256)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "m.gguf")
+            save_gguf(path, {"w": w}, quantize={"w": qtype})
+            loaded, _ = load_gguf(path)
+        err = (loaded["w"] - w).abs().max().item()
+        print(qtype, "max err", err)
+        assert err < tol, (qtype, err)
+
+
+def test_iq_grid_dequantize_only():
+    # grid IQ types dequantize (verified byte-exact against gguf-py
+    # during development) but refuse to quantize
+    import struct as _struct
+    sizes = {"IQ2_XXS": 66, "IQ2_XS": 74, "IQ3_XXS": 98,
+             "IQ1_S": 50, "IQ3_S": 110, "IQ2_S": 82, "IQ1_M": 56}
+    for qtype, block_bytes in sizes.items():
+        data = bytearray(block_bytes * 4)
+        if qtype != "IQ1_M":
+            data[0:2] = _struct.pack("<e", 0.01)
+        y = gguf_io.bytes_to_tensor(bytes(data),
+                                    gguf_io.NAME_TYPES[qtype], (1024,))
+        assert y.shape == (1024,) and torch.isfinite(y).all(), qtype
+        try:
+            gguf_io.tensor_to_bytes(torch.randn(256),
+                                    gguf_io.NAME_TYPES[qtype])
+        except NotImplementedError:
+            pass
+        else:
+            raise AssertionError(f"{qtype} should refuse to quantize")
+
+
 if __name__ == "__main__":
     test_gguf_roundtrip_f32()
     test_gguf_quantized()
@@ -242,4 +280,6 @@ if __name__ == "__main__":
     test_kquants()
     test_all_qtypes()
     test_q4k_dequant_timing()
+    test_iq_tq_mxfp4_quantize_roundtrip()
+    test_iq_grid_dequantize_only()
     print("all tests passed")

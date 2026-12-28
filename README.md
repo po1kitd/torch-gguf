@@ -21,10 +21,16 @@ loaded, metadata = load_gguf("model.gguf")
 ```
 
 Supported tensor types: F32, F16, BF16, the legacy block quants
-Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1 (32 values per block), and the
+Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1 (32 values per block), the
 k-quants Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K (256-value
-super-blocks, ggml layout). Quantization and dequantization are
-fully vectorized with torch tensor ops.
+super-blocks, ggml layout), IQ4_NL, IQ4_XS, the ternary TQ1_0
+and TQ2_0, and MXFP4. The grid IQ types IQ1_S, IQ1_M, IQ2_XXS,
+IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S dequantize (codebooks in
+`torch_gguf/iq_grids.py`, from ggml) but do not quantize: ggml
+quantizes those with an importance matrix, so `save_gguf` with
+one of them raises `NotImplementedError` instead of writing a
+poor approximation. Quantization and dequantization are fully
+vectorized with torch tensor ops.
 
 ## BitNet
 
